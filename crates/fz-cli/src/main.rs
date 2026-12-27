@@ -6,12 +6,15 @@ use fz_ntfs::boot::BootSector;
 use fz_ntfs::catalog::{Bitmap, Catalog};
 use fz_ntfs::record::{self, Body, ATTR_DATA};
 use fz_ntfs::volume::Volume;
+use fz_recovery::Target;
 use fz_storage::{ImageReader, StorageReader};
 
 const USAGE: &str = "cách dùng:
   fz info <image> [--offset N]
   fz scan-recycle <image> [--offset N]
-  fz recover-recycle <image> --output <thư mục> [--offset N]";
+  fz recover-recycle <image> --output <thư mục> [--offset N]
+  fz scan-deleted <image> [--offset N]
+  fz recover-deleted <image> --output <thư mục> [--offset N]";
 
 fn main() -> ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
@@ -24,6 +27,8 @@ fn main() -> ExitCode {
         (&["info", path], None) => info(path, offset),
         (&["scan-recycle", path], None) => recycle(path, offset, None),
         (&["recover-recycle", path], Some(out)) => recycle(path, offset, Some(Path::new(out))),
+        (&["scan-deleted", path], None) => deleted(path, offset, None),
+        (&["recover-deleted", path], Some(out)) => deleted(path, offset, Some(Path::new(out))),
         _ => return usage(),
     };
     match result {
@@ -48,35 +53,85 @@ fn take_option(args: &mut Vec<String>, name: &str) -> Option<String> {
     Some(value)
 }
 
-fn recycle(path: &str, offset: u64, output: Option<&Path>) -> Result<()> {
-    let source = ImageReader::open(path)?;
-    let volume = Volume::open(&source, offset)?;
-    let catalog = Catalog::scan(&volume);
-    let bitmap = Bitmap::load(&volume, &catalog)?;
-    if volume.mft_truncated {
-        eprintln!("cảnh báo: chỉ quét được một phần $MFT");
-    }
-    if catalog.bad_records > 0 {
-        eprintln!("cảnh báo: {} MFT record hỏng", catalog.bad_records);
-    }
-    let items = fz_recycle_bin::scan(&volume, &catalog, &bitmap);
-    for item in &items {
-        println!(
-            "{:?}\t{}\t{}\t{}",
-            item.status,
-            if item.deleted { "deleted" } else { "in-bin" },
-            item.original_path.as_deref().unwrap_or("?"),
-            item.note
-        );
-        if let Some(out) = output {
-            // Một file lỗi không làm dừng cả đợt khôi phục.
-            if let Err(e) = fz_recovery::write_item(&volume, &catalog, item, out) {
-                eprintln!("fz: không ghi được: {e}");
-            }
+struct Session {
+    source: ImageReader,
+    offset: u64,
+}
+
+impl Session {
+    fn with<T>(&self, run: impl FnOnce(&Volume, &Catalog, &Bitmap) -> Result<T>) -> Result<T> {
+        let volume = Volume::open(&self.source, self.offset)?;
+        let catalog = Catalog::scan(&volume);
+        let bitmap = Bitmap::load(&volume, &catalog)?;
+        if volume.mft_truncated {
+            eprintln!("cảnh báo: chỉ quét được một phần $MFT");
         }
+        if catalog.bad_records > 0 {
+            eprintln!("cảnh báo: {} MFT record hỏng", catalog.bad_records);
+        }
+        run(&volume, &catalog, &bitmap)
     }
-    println!("tổng: {} mục", items.len());
-    Ok(())
+}
+
+fn open(path: &str, offset: u64) -> Result<Session> {
+    Ok(Session {
+        source: ImageReader::open(path)?,
+        offset,
+    })
+}
+
+fn save(volume: &Volume, catalog: &Catalog, target: &Target, output: Option<&Path>) {
+    let Some(out) = output else { return };
+    // Một file lỗi không làm dừng cả đợt khôi phục.
+    if let Err(e) = fz_recovery::write_file(volume, catalog, target, out) {
+        eprintln!("fz: không ghi được: {e}");
+    }
+}
+
+fn recycle(path: &str, offset: u64, output: Option<&Path>) -> Result<()> {
+    open(path, offset)?.with(|volume, catalog, bitmap| {
+        let items = fz_recycle_bin::scan(volume, catalog, bitmap);
+        for item in &items {
+            println!(
+                "{:?}\t{}\t{}\t{}",
+                item.status,
+                if item.deleted { "deleted" } else { "in-bin" },
+                item.original_path.as_deref().unwrap_or("?"),
+                item.note
+            );
+            let target = Target {
+                status: item.status,
+                content_record: item.content_record,
+                original_path: item.original_path.as_deref(),
+            };
+            save(volume, catalog, &target, output);
+        }
+        println!("tổng: {} mục", items.len());
+        Ok(())
+    })
+}
+
+fn deleted(path: &str, offset: u64, output: Option<&Path>) -> Result<()> {
+    open(path, offset)?.with(|volume, catalog, bitmap| {
+        let items = fz_metadata_recovery::scan(volume, catalog, bitmap);
+        for item in &items {
+            println!(
+                "{:?}\t{}\t{}\t{}",
+                item.status,
+                item.size.map_or("?".to_string(), |s| s.to_string()),
+                item.path,
+                item.note
+            );
+            let target = Target {
+                status: item.status,
+                content_record: item.content_record,
+                original_path: Some(&item.path),
+            };
+            save(volume, catalog, &target, output);
+        }
+        println!("tổng: {} mục", items.len());
+        Ok(())
+    })
 }
 
 fn read_boot(source: &impl StorageReader, offset: u64) -> Result<BootSector> {

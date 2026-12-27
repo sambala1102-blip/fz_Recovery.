@@ -103,8 +103,19 @@ impl Catalog {
         Some(parts)
     }
 
-    /// Gộp stream $DATA không tên từ base record và các extension record.
+    /// Stream $DATA không tên.
     pub fn data(&self, volume: &Volume, number: u64) -> Result<Option<Data>> {
+        self.stream(volume, number, ATTR_DATA, false)
+    }
+
+    /// Gộp một attribute từ base record và các extension record.
+    pub fn stream(
+        &self,
+        volume: &Volume,
+        number: u64,
+        type_code: u32,
+        named: bool,
+    ) -> Result<Option<Data>> {
         let mut records = vec![number];
         records.extend(self.extensions.get(&number).into_iter().flatten());
         let wanted = self.entries.get(&number).map(|e| (e.sequence, e.in_use));
@@ -126,7 +137,7 @@ impl Catalog {
                 }
             }
             for a in &rec.attributes {
-                if a.type_code != ATTR_DATA || a.named {
+                if a.type_code != type_code || a.named != named {
                     continue;
                 }
                 // 0x00FF: nén, 0x4000: mã hoá EFS.

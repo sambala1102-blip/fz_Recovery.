@@ -1,0 +1,12 @@
+[package]
+name = "fz-metadata-recovery"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+fz-core = { path = "../fz-core" }
+fz-ntfs = { path = "../fz-ntfs" }
+
+[lints]
+workspace = true

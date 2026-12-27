@@ -2,6 +2,7 @@
 
 pub mod boot;
 pub mod catalog;
+pub mod index;
 pub mod name;
 pub mod record;
 pub mod runs;

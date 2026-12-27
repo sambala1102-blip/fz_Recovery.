@@ -7,7 +7,6 @@ use std::path::{Path, PathBuf};
 use fz_core::{Error, Result, Status};
 use fz_ntfs::catalog::Catalog;
 use fz_ntfs::volume::Volume;
-use fz_recycle_bin::Item;
 
 /// Tên thư mục theo mức tin cậy; `None` nghĩa là không có gì đáng ghi ra.
 fn bucket(status: Status) -> Option<&'static str> {
@@ -73,20 +72,27 @@ fn create_unique(dir: &Path, name: &str) -> Result<(PathBuf, File)> {
     Err(Error::Invalid("quá nhiều file trùng tên"))
 }
 
+/// Một file cần ghi ra.
+pub struct Target<'a> {
+    pub status: Status,
+    pub content_record: Option<u64>,
+    pub original_path: Option<&'a str>,
+}
+
 /// Trả về `None` nếu mục này không có nội dung để ghi.
-pub fn write_item(
+pub fn write_file(
     volume: &Volume,
     catalog: &Catalog,
-    item: &Item,
+    target: &Target,
     out: &Path,
 ) -> Result<Option<PathBuf>> {
-    let (Some(bucket), Some(record)) = (bucket(item.status), item.content_record) else {
+    let (Some(bucket), Some(record)) = (bucket(target.status), target.content_record) else {
         return Ok(None);
     };
     let Some(data) = catalog.data(volume, record)? else {
         return Ok(None);
     };
-    let mut parts = match &item.original_path {
+    let mut parts = match target.original_path {
         Some(p) => safe_components(p),
         None => vec![format!("record-{record}")],
     };

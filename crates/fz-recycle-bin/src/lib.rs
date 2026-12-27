@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashMap};
 use fz_core::Status;
 use fz_ntfs::catalog::{Bitmap, Catalog, Entry};
 use fz_ntfs::name::record_number;
-use fz_ntfs::volume::{Data, Volume};
+use fz_ntfs::volume::Volume;
 use index_file::IndexInfo;
 
 /// $I lớn nhất hợp lệ.
@@ -172,32 +172,14 @@ struct Assessed {
     data_size: Option<u64>,
 }
 
-/// Đánh giá khả năng đọc lại nội dung của một record.
 fn assess(volume: &Volume, catalog: &Catalog, bitmap: &Bitmap, entry: &Entry) -> Assessed {
-    let data: Option<Data> = catalog.data(volume, entry.number).ok().flatten();
-    let (status, note) = match &data {
-        None => (Status::MetadataOnly, "không đọc được $DATA"),
-        Some(d) if volume.recoverable_len(d) < d.size() => (Status::Partial, "thiếu data run"),
-        Some(_) if entry.in_use => (Status::Complete, "record đang dùng"),
-        Some(Data::Resident(_)) => (
-            Status::Complete,
-            "nội dung nằm trong record chưa tái sử dụng",
-        ),
-        Some(d) => match bitmap.allocated(d) {
-            (0, _) => (
-                Status::Unverified,
-                "cluster đang trống, không chứng minh được là chưa bị ghi đè",
-            ),
-            (used, total) if used < total => (Status::Partial, "một phần cluster đã cấp phát lại"),
-            _ => (Status::Corrupted, "cluster đã cấp phát lại"),
-        },
-    };
-    let mut item = Item::new(status, note);
+    let a = fz_metadata_recovery::assess(volume, catalog, bitmap, entry);
+    let mut item = Item::new(a.status, a.note);
     item.content_record = Some(entry.number);
     item.deleted = !entry.in_use;
     Assessed {
-        data_size: data.map(|d| d.size()),
         item,
+        data_size: a.size,
     }
 }
 

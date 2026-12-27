@@ -9,6 +9,8 @@ const STRIDE: usize = 512;
 
 pub const ATTR_FILE_NAME: u32 = 0x30;
 pub const ATTR_DATA: u32 = 0x80;
+pub const ATTR_INDEX_ROOT: u32 = 0x90;
+pub const ATTR_INDEX_ALLOCATION: u32 = 0xA0;
 
 /// Kiểm tra toàn bộ rồi mới sửa buffer, nên khi lỗi buffer giữ nguyên.
 pub fn apply_fixup(buf: &mut [u8]) -> Result<()> {
