@@ -9,6 +9,8 @@ name = "fz"
 path = "src/main.rs"
 
 [dependencies]
+fz-partition = { path = "../fz-partition" }
+fz-partition-recovery = { path = "../fz-partition-recovery" }
 fz-metadata-recovery = { path = "../fz-metadata-recovery" }
 fz-core = { path = "../fz-core" }
 fz-storage = { path = "../fz-storage" }

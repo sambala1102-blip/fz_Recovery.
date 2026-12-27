@@ -2,6 +2,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use fz_core::{Error, Result};
+use fz_metadata_recovery::DeletedFile;
 use fz_ntfs::boot::BootSector;
 use fz_ntfs::catalog::{Bitmap, Catalog};
 use fz_ntfs::record::{self, Body, ATTR_DATA};
@@ -11,24 +12,45 @@ use fz_storage::{ImageReader, StorageReader};
 
 const USAGE: &str = "cách dùng:
   fz info <image> [--offset N]
+  fz scan-partitions <image>
+  fz scan-volume <image> [--offset N]
+  fz recover-volume <image> --output <thư mục> [--offset N]
   fz scan-recycle <image> [--offset N]
   fz recover-recycle <image> --output <thư mục> [--offset N]
   fz scan-deleted <image> [--offset N]
-  fz recover-deleted <image> --output <thư mục> [--offset N]";
+  fz recover-deleted <image> --output <thư mục> [--offset N]
+(các lệnh scan/recover nhận thêm --boot-at N: đọc boot sector từ bản backup)";
 
 fn main() -> ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let Ok(offset) = take_option(&mut args, "--offset").map_or(Ok(0), |v| v.parse::<u64>()) else {
         return usage();
     };
+    let Ok(boot_at) = take_option(&mut args, "--boot-at")
+        .map(|v| v.parse::<u64>())
+        .transpose()
+    else {
+        return usage();
+    };
+    let at = Location { offset, boot_at };
     let output = take_option(&mut args, "--output");
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match (words.as_slice(), &output) {
         (&["info", path], None) => info(path, offset),
-        (&["scan-recycle", path], None) => recycle(path, offset, None),
-        (&["recover-recycle", path], Some(out)) => recycle(path, offset, Some(Path::new(out))),
-        (&["scan-deleted", path], None) => deleted(path, offset, None),
-        (&["recover-deleted", path], Some(out)) => deleted(path, offset, Some(Path::new(out))),
+        (&["scan-partitions", path], None) => partitions(path),
+        (&["scan-recycle", path], None) => recycle(path, at, None),
+        (&["recover-recycle", path], Some(out)) => recycle(path, at, Some(Path::new(out))),
+        (&["scan-deleted", path], None) => files(path, at, fz_metadata_recovery::scan, None),
+        (&["recover-deleted", path], Some(out)) => {
+            files(path, at, fz_metadata_recovery::scan, Some(Path::new(out)))
+        }
+        (&["scan-volume", path], None) => files(path, at, fz_metadata_recovery::live_files, None),
+        (&["recover-volume", path], Some(out)) => files(
+            path,
+            at,
+            fz_metadata_recovery::live_files,
+            Some(Path::new(out)),
+        ),
         _ => return usage(),
     };
     match result {
@@ -56,11 +78,15 @@ fn take_option(args: &mut Vec<String>, name: &str) -> Option<String> {
 struct Session {
     source: ImageReader,
     offset: u64,
+    boot_at: Option<u64>,
 }
 
 impl Session {
     fn with<T>(&self, run: impl FnOnce(&Volume, &Catalog, &Bitmap) -> Result<T>) -> Result<T> {
-        let volume = Volume::open(&self.source, self.offset)?;
+        let volume = match self.boot_at {
+            None => Volume::open(&self.source, self.offset)?,
+            Some(at) => Volume::open_with(&self.source, self.offset, read_boot(&self.source, at)?)?,
+        };
         let catalog = Catalog::scan(&volume);
         let bitmap = Bitmap::load(&volume, &catalog)?;
         if volume.mft_truncated {
@@ -73,11 +99,52 @@ impl Session {
     }
 }
 
-fn open(path: &str, offset: u64) -> Result<Session> {
+fn open(path: &str, at: Location) -> Result<Session> {
     Ok(Session {
         source: ImageReader::open(path)?,
-        offset,
+        offset: at.offset,
+        boot_at: at.boot_at,
     })
+}
+
+/// Vị trí volume trong nguồn.
+#[derive(Clone, Copy)]
+struct Location {
+    offset: u64,
+    /// Đọc boot sector ở đây thay vì tại `offset`.
+    boot_at: Option<u64>,
+}
+
+fn partitions(path: &str) -> Result<()> {
+    let source = ImageReader::open(path)?;
+    let report = fz_partition_recovery::scan(&source, &mut |done, total| {
+        eprint!("\rđã quét {}/{} MiB", done >> 20, total >> 20);
+    })?;
+    eprintln!();
+    println!("Bảng phân vùng hiện tại:");
+    for p in &report.table {
+        println!(
+            "  {}\toffset={}\tsize={}\t{}",
+            p.scheme, p.start, p.size, p.kind
+        );
+    }
+    println!("Ứng viên NTFS:");
+    for (i, c) in report.candidates.iter().enumerate() {
+        println!(
+            "  #{i}\toffset={}\tsize={}\tserial={:016X}\t{:?}\t{}",
+            c.start,
+            c.size(),
+            c.boot.serial,
+            c.level(),
+            c.evidence()
+        );
+        match c.boot_at() {
+            Some(at) if at == c.start => println!("      dùng: --offset {}", c.start),
+            Some(at) => println!("      dùng: --offset {} --boot-at {at}", c.start),
+            None => {}
+        }
+    }
+    Ok(())
 }
 
 fn save(volume: &Volume, catalog: &Catalog, target: &Target, output: Option<&Path>) {
@@ -88,8 +155,8 @@ fn save(volume: &Volume, catalog: &Catalog, target: &Target, output: Option<&Pat
     }
 }
 
-fn recycle(path: &str, offset: u64, output: Option<&Path>) -> Result<()> {
-    open(path, offset)?.with(|volume, catalog, bitmap| {
+fn recycle(path: &str, at: Location, output: Option<&Path>) -> Result<()> {
+    open(path, at)?.with(|volume, catalog, bitmap| {
         let items = fz_recycle_bin::scan(volume, catalog, bitmap);
         for item in &items {
             println!(
@@ -111,9 +178,11 @@ fn recycle(path: &str, offset: u64, output: Option<&Path>) -> Result<()> {
     })
 }
 
-fn deleted(path: &str, offset: u64, output: Option<&Path>) -> Result<()> {
-    open(path, offset)?.with(|volume, catalog, bitmap| {
-        let items = fz_metadata_recovery::scan(volume, catalog, bitmap);
+type Lister = fn(&Volume, &Catalog, &Bitmap) -> Vec<DeletedFile>;
+
+fn files(path: &str, at: Location, list: Lister, output: Option<&Path>) -> Result<()> {
+    open(path, at)?.with(|volume, catalog, bitmap| {
+        let items = list(volume, catalog, bitmap);
         for item in &items {
             println!(
                 "{:?}\t{}\t{}\t{}",

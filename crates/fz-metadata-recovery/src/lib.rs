@@ -111,6 +111,47 @@ fn index_entries(volume: &Volume, catalog: &Catalog, dir: u64) -> Vec<IndexEntry
     found
 }
 
+/// Mọi file còn in-use của một volume đã mất (bị xóa phân vùng hoặc bị tạo đè).
+///
+/// $Bitmap ở đây là của volume cũ, không biết gì về dữ liệu ghi sau này, nên nội dung
+/// non-resident chỉ được coi là `Unverified`.
+pub fn live_files(volume: &Volume, catalog: &Catalog, bitmap: &Bitmap) -> Vec<DeletedFile> {
+    let mut numbers: Vec<u64> = catalog.entries.keys().copied().collect();
+    numbers.sort_unstable();
+    let mut files = Vec::new();
+    for entry in numbers.iter().filter_map(|n| catalog.entries.get(n)) {
+        if !entry.in_use || entry.is_directory || entry.number < FIRST_USER_RECORD {
+            continue;
+        }
+        let (path, path_complete) = match &entry.name {
+            Some(n) => path_of(catalog, n.parent, &n.name),
+            None => (format!("{ORPHAN}\\record-{}", entry.number), false),
+        };
+        // $Extend là metadata của NTFS.
+        if path.starts_with("$Extend\\") {
+            continue;
+        }
+        let mut a = assess(volume, catalog, bitmap, entry);
+        let resident = matches!(
+            catalog.data(volume, entry.number),
+            Ok(Some(Data::Resident(_)))
+        );
+        if a.status == Status::Complete && !resident {
+            a.status = Status::Unverified;
+            a.note = "mapping đầy đủ, không chứng minh được là chưa bị ghi đè";
+        }
+        files.push(DeletedFile {
+            status: a.status,
+            path,
+            path_complete,
+            size: a.size,
+            content_record: Some(entry.number),
+            note: a.note,
+        });
+    }
+    files
+}
+
 pub fn scan(volume: &Volume, catalog: &Catalog, bitmap: &Bitmap) -> Vec<DeletedFile> {
     let mut numbers: Vec<u64> = catalog.entries.keys().copied().collect();
     numbers.sort_unstable();

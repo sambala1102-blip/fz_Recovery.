@@ -45,25 +45,19 @@ impl<'a> Volume<'a> {
     pub fn open(source: &'a dyn StorageReader, start: u64) -> Result<Self> {
         let mut sector = [0u8; 512];
         source.read_exact_at(start, &mut sector)?;
-        let boot = BootSector::parse(&sector)?;
-        let at = boot
-            .mft_lcn
-            .checked_mul(u64::from(boot.cluster_size))
-            .and_then(|o| o.checked_add(start))
-            .ok_or(Error::Invalid("offset MFT"))?;
-        let mut buf = vec![0u8; boot.record_size as usize];
-        source.read_exact_at(at, &mut buf)?;
-        record::apply_fixup(&mut buf)?;
-        let first = record::parse(&buf)?;
-        let attr = first
-            .attributes
-            .iter()
-            .find(|a| a.type_code == ATTR_DATA && !a.named)
-            .ok_or(Error::Invalid("$MFT không có $DATA"))?;
-        let Body::NonResident { data_size, .. } = attr.body else {
-            return Err(Error::Invalid("$DATA của $MFT phải non-resident"));
-        };
-        let mft = attr.runs(boot.total_clusters())?;
+        Self::open_with(source, start, BootSector::parse(&sector)?)
+    }
+
+    /// Mở volume bắt đầu tại `start` bằng boot sector lấy từ nơi khác (bản backup).
+    pub fn open_with(source: &'a dyn StorageReader, start: u64, boot: BootSector) -> Result<Self> {
+        // Record 0 hỏng thì dùng bản trong $MFTMirr.
+        let (data_size, mft) = mft_layout(source, start, &boot, boot.mft_lcn)
+            .or_else(|e| mft_layout(source, start, &boot, boot.mft_mirror_lcn).map_err(|_| e))?;
+        if mft_belongs(source, start, &boot) == Some(false) {
+            return Err(Error::Invalid(
+                "$MFT tại vị trí này thuộc filesystem khác ($Bitmap không khớp kích thước volume)",
+            ));
+        }
         let mapped = mapped_bytes(&mft, boot.cluster_size);
         let record_count = data_size
             .min(mapped)
@@ -171,6 +165,56 @@ impl<'a> Volume<'a> {
         }
         Ok(())
     }
+}
+
+/// $MFT tại `boot.mft_lcn` có thuộc đúng filesystem này không, xét theo kích thước $Bitmap.
+/// `None` nếu record 6 không đọc được nên không kết luận được.
+pub fn mft_belongs(source: &dyn StorageReader, start: u64, boot: &BootSector) -> Option<bool> {
+    let at = boot
+        .mft_lcn
+        .checked_mul(u64::from(boot.cluster_size))?
+        .checked_add(start)?
+        .checked_add(u64::from(boot.record_size).checked_mul(6)?)?;
+    let mut buf = vec![0u8; boot.record_size as usize];
+    source.read_exact_at(at, &mut buf).ok()?;
+    record::apply_fixup(&mut buf).ok()?;
+    let rec = record::parse(&buf).ok()?;
+    let attr = rec
+        .attributes
+        .iter()
+        .find(|a| a.type_code == ATTR_DATA && !a.named)?;
+    let Body::NonResident { data_size, .. } = attr.body else {
+        return None;
+    };
+    // Một bit mỗi cluster, làm tròn lên bội số 8 byte.
+    let need = boot.total_clusters().div_ceil(8);
+    Some((need..=need.saturating_add(8)).contains(&data_size))
+}
+
+/// (data size, data run) của $MFT, đọc từ record 0 tại cluster `lcn`.
+fn mft_layout(
+    source: &dyn StorageReader,
+    start: u64,
+    boot: &BootSector,
+    lcn: u64,
+) -> Result<(u64, Vec<Run>)> {
+    let at = lcn
+        .checked_mul(u64::from(boot.cluster_size))
+        .and_then(|o| o.checked_add(start))
+        .ok_or(Error::Invalid("offset MFT"))?;
+    let mut buf = vec![0u8; boot.record_size as usize];
+    source.read_exact_at(at, &mut buf)?;
+    record::apply_fixup(&mut buf)?;
+    let first = record::parse(&buf)?;
+    let attr = first
+        .attributes
+        .iter()
+        .find(|a| a.type_code == ATTR_DATA && !a.named)
+        .ok_or(Error::Invalid("$MFT không có $DATA"))?;
+    let Body::NonResident { data_size, .. } = attr.body else {
+        return Err(Error::Invalid("$DATA của $MFT phải non-resident"));
+    };
+    Ok((data_size, attr.runs(boot.total_clusters())?))
 }
 
 /// Số byte liên tục tính từ VCN 0 mà các run mô tả.

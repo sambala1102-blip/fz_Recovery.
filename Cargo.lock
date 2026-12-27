@@ -9,6 +9,8 @@ dependencies = [
  "fz-core",
  "fz-metadata-recovery",
  "fz-ntfs",
+ "fz-partition",
+ "fz-partition-recovery",
  "fz-recovery",
  "fz-recycle-bin",
  "fz-storage",
@@ -31,6 +33,24 @@ name = "fz-ntfs"
 version = "0.1.0"
 dependencies = [
  "fz-core",
+ "fz-storage",
+]
+
+[[package]]
+name = "fz-partition"
+version = "0.1.0"
+dependencies = [
+ "fz-core",
+ "fz-storage",
+]
+
+[[package]]
+name = "fz-partition-recovery"
+version = "0.1.0"
+dependencies = [
+ "fz-core",
+ "fz-ntfs",
+ "fz-partition",
  "fz-storage",
 ]
 
