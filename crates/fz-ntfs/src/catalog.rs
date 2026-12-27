@@ -1,0 +1,204 @@
+//! Quét toàn bộ MFT (cả record đã xóa) thành danh mục gọn trong RAM.
+
+use std::collections::HashMap;
+
+use fz_core::{Error, Result};
+
+use crate::name::{self, record_number, sequence};
+use crate::record::{self, Body, ATTR_DATA, ATTR_FILE_NAME};
+use crate::volume::{Data, Volume};
+
+const ROOT: u64 = 5;
+const BITMAP: u64 = 6;
+const MAX_DEPTH: usize = 256;
+
+#[derive(Debug, Clone)]
+pub struct Entry {
+    pub number: u64,
+    pub sequence: u16,
+    pub in_use: bool,
+    pub is_directory: bool,
+    /// `None` khi record không còn $FILE_NAME.
+    pub name: Option<name::FileName>,
+}
+
+#[derive(Default)]
+pub struct Catalog {
+    pub entries: HashMap<u64, Entry>,
+    /// base record -> các extension record.
+    extensions: HashMap<u64, Vec<u64>>,
+    /// Record có chữ ký FILE nhưng hỏng.
+    pub bad_records: u64,
+}
+
+impl Catalog {
+    pub fn scan(volume: &Volume) -> Catalog {
+        let mut catalog = Catalog::default();
+        for number in 0..volume.record_count {
+            if catalog.add(volume, number).is_err() {
+                catalog.bad_records = catalog.bad_records.saturating_add(1);
+            }
+        }
+        catalog
+    }
+
+    fn add(&mut self, volume: &Volume, number: u64) -> Result<()> {
+        let Some(buf) = volume.read_record(number)? else {
+            return Ok(());
+        };
+        let rec = record::parse(&buf)?;
+        if rec.base != 0 {
+            self.extensions
+                .entry(record_number(rec.base))
+                .or_default()
+                .push(number);
+            return Ok(());
+        }
+        // Ưu tiên tên dài (Win32/POSIX) hơn tên 8.3.
+        let name = rec
+            .attributes
+            .iter()
+            .filter(|a| a.type_code == ATTR_FILE_NAME)
+            .filter_map(|a| match a.body {
+                Body::Resident(v) => name::parse(v).ok(),
+                Body::NonResident { .. } => None,
+            })
+            .min_by_key(|n| n.namespace == name::NAMESPACE_DOS);
+        self.entries.insert(
+            number,
+            Entry {
+                number,
+                sequence: rec.sequence,
+                in_use: rec.in_use,
+                is_directory: rec.is_directory,
+                name,
+            },
+        );
+        Ok(())
+    }
+
+    /// Thư mục mà `reference` trỏ tới, chỉ khi sequence chứng tỏ record chưa bị dùng lại.
+    pub fn parent(&self, reference: u64) -> Option<&Entry> {
+        let entry = self.entries.get(&record_number(reference))?;
+        let wanted = sequence(reference);
+        // NTFS tăng sequence khi xóa record.
+        let same =
+            entry.sequence == wanted || (!entry.in_use && entry.sequence == wanted.wrapping_add(1));
+        (same && entry.is_directory).then_some(entry)
+    }
+
+    /// Đường dẫn từ gốc volume. `None` nếu chuỗi thư mục cha bị đứt.
+    pub fn path(&self, entry: &Entry) -> Option<Vec<String>> {
+        let mut parts = Vec::new();
+        let mut current = entry;
+        while current.number != ROOT {
+            if parts.len() >= MAX_DEPTH {
+                return None;
+            }
+            let file_name = current.name.as_ref()?;
+            parts.push(file_name.name.clone());
+            current = self.parent(file_name.parent)?;
+        }
+        parts.reverse();
+        Some(parts)
+    }
+
+    /// Gộp stream $DATA không tên từ base record và các extension record.
+    pub fn data(&self, volume: &Volume, number: u64) -> Result<Option<Data>> {
+        let mut records = vec![number];
+        records.extend(self.extensions.get(&number).into_iter().flatten());
+        let wanted = self.entries.get(&number).map(|e| (e.sequence, e.in_use));
+        let mut runs = Vec::new();
+        let mut sizes = None;
+        for n in records {
+            let Some(buf) = volume.read_record(n)? else {
+                continue;
+            };
+            let rec = record::parse(&buf)?;
+            if n != number {
+                // Bỏ extension record thuộc đời trước của base record.
+                let ok = wanted.is_some_and(|(seq, in_use)| {
+                    let s = sequence(rec.base);
+                    s == seq || (!in_use && s.wrapping_add(1) == seq)
+                });
+                if !ok {
+                    continue;
+                }
+            }
+            for a in &rec.attributes {
+                if a.type_code != ATTR_DATA || a.named {
+                    continue;
+                }
+                // 0x00FF: nén, 0x4000: mã hoá EFS.
+                if a.flags & 0x40FF != 0 {
+                    return Err(Error::Invalid("file nén hoặc EFS chưa hỗ trợ"));
+                }
+                match a.body {
+                    Body::Resident(v) => return Ok(Some(Data::Resident(v.to_vec()))),
+                    Body::NonResident {
+                        first_vcn,
+                        data_size,
+                        initialized_size,
+                        ..
+                    } => {
+                        if first_vcn == 0 {
+                            sizes = Some((data_size, initialized_size));
+                        }
+                        runs.extend(a.runs(volume.boot.total_clusters())?);
+                    }
+                }
+            }
+        }
+        runs.sort_by_key(|r| r.vcn);
+        Ok(sizes.map(|(size, initialized)| Data::Mapped {
+            runs,
+            size,
+            initialized,
+        }))
+    }
+}
+
+/// $Bitmap hiện tại của volume: bit 1 là cluster đang được cấp phát.
+pub struct Bitmap(Vec<u8>);
+
+impl Bitmap {
+    pub fn load(volume: &Volume, catalog: &Catalog) -> Result<Self> {
+        let data = catalog
+            .data(volume, BITMAP)?
+            .ok_or(Error::Invalid("không đọc được $Bitmap"))?;
+        let needed = volume.boot.total_clusters().div_ceil(8);
+        // Chặn cấp phát quá mức khi boot sector hoặc record bị hỏng.
+        if data.size() > needed.saturating_add(4096) || data.size() > 1 << 29 {
+            return Err(Error::Invalid("kích thước $Bitmap"));
+        }
+        let mut bytes = Vec::new();
+        volume.copy_data(&data, &mut bytes)?;
+        Ok(Self(bytes))
+    }
+
+    fn is_set(&self, cluster: u64) -> bool {
+        usize::try_from(cluster / 8)
+            .ok()
+            .and_then(|i| self.0.get(i))
+            // Ngoài phạm vi bitmap: coi là đã dùng, không tự tin quá mức.
+            .is_none_or(|b| b >> (cluster % 8) & 1 == 1)
+    }
+
+    /// (số cluster đang bị cấp phát, tổng số cluster) của một stream.
+    pub fn allocated(&self, data: &Data) -> (u64, u64) {
+        let Data::Mapped { runs, .. } = data else {
+            return (0, 0);
+        };
+        let (mut used, mut total) = (0u64, 0u64);
+        for run in runs {
+            let Some(lcn) = run.lcn else { continue };
+            for c in lcn..lcn.saturating_add(run.clusters) {
+                total = total.saturating_add(1);
+                if self.is_set(c) {
+                    used = used.saturating_add(1);
+                }
+            }
+        }
+        (used, total)
+    }
+}

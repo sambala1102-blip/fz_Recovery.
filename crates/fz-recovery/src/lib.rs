@@ -1,0 +1,120 @@
+//! Ghi kết quả ra thư mục đích. Không bao giờ ghi đè file có sẵn.
+
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use fz_core::{Error, Result, Status};
+use fz_ntfs::catalog::Catalog;
+use fz_ntfs::volume::Volume;
+use fz_recycle_bin::Item;
+
+/// Tên thư mục theo mức tin cậy; `None` nghĩa là không có gì đáng ghi ra.
+fn bucket(status: Status) -> Option<&'static str> {
+    match status {
+        Status::Complete => Some("complete"),
+        Status::Partial => Some("partial"),
+        Status::Unverified => Some("unverified"),
+        Status::ContentOnly => Some("content_only"),
+        Status::MetadataOnly | Status::Corrupted => None,
+    }
+}
+
+/// Đường dẫn từ đĩa là dữ liệu không tin cậy: không được thoát khỏi thư mục đích.
+pub fn safe_components(path: &str) -> Vec<String> {
+    path.split(['\\', '/'])
+        .filter(|p| !p.is_empty() && *p != "." && *p != "..")
+        .map(safe_name)
+        .collect()
+}
+
+fn safe_name(part: &str) -> String {
+    let mut name: String = part
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '|' | '?' | '*' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect();
+    // Windows bỏ dấu chấm/khoảng trắng cuối và giữ riêng tên thiết bị.
+    if name.ends_with(['.', ' ']) {
+        name.push('_');
+    }
+    let stem = name.split('.').next().unwrap_or("").to_ascii_uppercase();
+    let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.ends_with(|c: char| c.is_ascii_digit()));
+    if device {
+        name.insert(0, '_');
+    }
+    name
+}
+
+/// Tạo file mới; nếu trùng tên thì thêm "~n" vào trước.
+fn create_unique(dir: &Path, name: &str) -> Result<(PathBuf, File)> {
+    for n in 0..1000u32 {
+        let candidate = if n == 0 {
+            dir.join(name)
+        } else {
+            dir.join(format!("~{n} {name}"))
+        };
+        match File::options()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => return Ok((candidate, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(Error::Invalid("quá nhiều file trùng tên"))
+}
+
+/// Trả về `None` nếu mục này không có nội dung để ghi.
+pub fn write_item(
+    volume: &Volume,
+    catalog: &Catalog,
+    item: &Item,
+    out: &Path,
+) -> Result<Option<PathBuf>> {
+    let (Some(bucket), Some(record)) = (bucket(item.status), item.content_record) else {
+        return Ok(None);
+    };
+    let Some(data) = catalog.data(volume, record)? else {
+        return Ok(None);
+    };
+    let mut parts = match &item.original_path {
+        Some(p) => safe_components(p),
+        None => vec![format!("record-{record}")],
+    };
+    let Some(name) = parts.pop() else {
+        return Err(Error::Invalid("đường dẫn rỗng"));
+    };
+    let mut dir = out.join(bucket);
+    dir.extend(parts);
+    fs::create_dir_all(&dir)?;
+    let (path, mut file) = create_unique(&dir, &name)?;
+    volume.copy_data(&data, &mut file)?;
+    file.flush()?;
+    Ok(Some(path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cannot_escape_output_directory() {
+        assert_eq!(
+            safe_components("C:\\..\\..\\etc/./passwd"),
+            ["C_", "etc", "passwd"]
+        );
+        assert_eq!(
+            safe_components("CON.txt\\a. \\x:y"),
+            ["_CON.txt", "a. _", "x_y"]
+        );
+    }
+}

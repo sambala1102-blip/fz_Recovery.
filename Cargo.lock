@@ -8,6 +8,8 @@ version = "0.1.0"
 dependencies = [
  "fz-core",
  "fz-ntfs",
+ "fz-recovery",
+ "fz-recycle-bin",
  "fz-storage",
 ]
 
@@ -20,6 +22,26 @@ name = "fz-ntfs"
 version = "0.1.0"
 dependencies = [
  "fz-core",
+ "fz-storage",
+]
+
+[[package]]
+name = "fz-recovery"
+version = "0.1.0"
+dependencies = [
+ "fz-core",
+ "fz-ntfs",
+ "fz-recycle-bin",
+ "fz-storage",
+]
+
+[[package]]
+name = "fz-recycle-bin"
+version = "0.1.0"
+dependencies = [
+ "fz-core",
+ "fz-ntfs",
+ "fz-storage",
 ]
 
 [[package]]

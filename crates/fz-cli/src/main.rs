@@ -1,33 +1,82 @@
+use std::path::Path;
 use std::process::ExitCode;
 
 use fz_core::{Error, Result};
 use fz_ntfs::boot::BootSector;
+use fz_ntfs::catalog::{Bitmap, Catalog};
 use fz_ntfs::record::{self, Body, ATTR_DATA};
+use fz_ntfs::volume::Volume;
 use fz_storage::{ImageReader, StorageReader};
 
-const USAGE: &str = "cách dùng: fz info <image> [--offset <byte đầu volume>]";
+const USAGE: &str = "cách dùng:
+  fz info <image> [--offset N]
+  fz scan-recycle <image> [--offset N]
+  fz recover-recycle <image> --output <thư mục> [--offset N]";
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let (path, offset) = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-        ["info", path] => (path, Ok(0)),
-        ["info", path, "--offset", n] => (path, n.parse::<u64>()),
-        _ => {
-            eprintln!("{USAGE}");
-            return ExitCode::from(2);
-        }
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let Ok(offset) = take_option(&mut args, "--offset").map_or(Ok(0), |v| v.parse::<u64>()) else {
+        return usage();
     };
-    let Ok(offset) = offset else {
-        eprintln!("{USAGE}");
-        return ExitCode::from(2);
+    let output = take_option(&mut args, "--output");
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    let result = match (words.as_slice(), &output) {
+        (&["info", path], None) => info(path, offset),
+        (&["scan-recycle", path], None) => recycle(path, offset, None),
+        (&["recover-recycle", path], Some(out)) => recycle(path, offset, Some(Path::new(out))),
+        _ => return usage(),
     };
-    match info(path, offset) {
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("fz: {e}");
             ExitCode::FAILURE
         }
     }
+}
+
+fn usage() -> ExitCode {
+    eprintln!("{USAGE}");
+    ExitCode::from(2)
+}
+
+/// Lấy `--name value` ra khỏi danh sách tham số.
+fn take_option(args: &mut Vec<String>, name: &str) -> Option<String> {
+    let at = args.iter().position(|a| a == name)?;
+    let value = args.get(at.saturating_add(1))?.clone();
+    args.drain(at..=at.saturating_add(1));
+    Some(value)
+}
+
+fn recycle(path: &str, offset: u64, output: Option<&Path>) -> Result<()> {
+    let source = ImageReader::open(path)?;
+    let volume = Volume::open(&source, offset)?;
+    let catalog = Catalog::scan(&volume);
+    let bitmap = Bitmap::load(&volume, &catalog)?;
+    if volume.mft_truncated {
+        eprintln!("cảnh báo: chỉ quét được một phần $MFT");
+    }
+    if catalog.bad_records > 0 {
+        eprintln!("cảnh báo: {} MFT record hỏng", catalog.bad_records);
+    }
+    let items = fz_recycle_bin::scan(&volume, &catalog, &bitmap);
+    for item in &items {
+        println!(
+            "{:?}\t{}\t{}\t{}",
+            item.status,
+            if item.deleted { "deleted" } else { "in-bin" },
+            item.original_path.as_deref().unwrap_or("?"),
+            item.note
+        );
+        if let Some(out) = output {
+            // Một file lỗi không làm dừng cả đợt khôi phục.
+            if let Err(e) = fz_recovery::write_item(&volume, &catalog, item, out) {
+                eprintln!("fz: không ghi được: {e}");
+            }
+        }
+    }
+    println!("tổng: {} mục", items.len());
+    Ok(())
 }
 
 fn read_boot(source: &impl StorageReader, offset: u64) -> Result<BootSector> {

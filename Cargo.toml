@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/fz-core", "crates/fz-storage", "crates/fz-ntfs", "crates/fz-cli"]
+members = ["crates/fz-core", "crates/fz-storage", "crates/fz-ntfs", "crates/fz-recycle-bin", "crates/fz-recovery", "crates/fz-cli"]
 
 [workspace.package]
 version = "0.1.0"

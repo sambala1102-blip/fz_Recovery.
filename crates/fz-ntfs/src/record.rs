@@ -7,6 +7,7 @@ use crate::runs::{self, Run};
 /// NTFS áp dụng fixup theo bước 512 byte, kể cả khi sector là 4096 byte.
 const STRIDE: usize = 512;
 
+pub const ATTR_FILE_NAME: u32 = 0x30;
 pub const ATTR_DATA: u32 = 0x80;
 
 /// Kiểm tra toàn bộ rồi mới sửa buffer, nên khi lỗi buffer giữ nguyên.
@@ -80,6 +81,8 @@ pub struct Record<'a> {
     pub sequence: u16,
     pub in_use: bool,
     pub is_directory: bool,
+    /// Tham chiếu tới base record (0 nếu chính nó là base).
+    pub base: u64,
     pub attributes: Vec<Attribute<'a>>,
 }
 
@@ -144,6 +147,7 @@ pub fn parse(buf: &[u8]) -> Result<Record<'_>> {
         sequence: u16_at(buf, 0x10)?,
         in_use: flags & 1 != 0,
         is_directory: flags & 2 != 0,
+        base: u64_at(buf, 0x20)?,
         attributes,
     })
 }

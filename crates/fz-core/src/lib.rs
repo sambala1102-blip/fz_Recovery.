@@ -15,6 +15,23 @@ pub enum Error {
     Invalid(&'static str),
 }
 
+/// Mức độ tin cậy của một kết quả khôi phục.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    /// Mapping đầy đủ, record còn nguyên. Chưa phải xác minh nội dung bằng hash.
+    Complete,
+    /// Mất một phần dữ liệu.
+    Partial,
+    /// Đọc được nhưng không có gì bảo đảm nội dung còn đúng.
+    Unverified,
+    /// Chỉ còn metadata.
+    MetadataOnly,
+    /// Chỉ còn nội dung, tên và đường dẫn gốc không xác minh được.
+    ContentOnly,
+    /// Vùng dữ liệu đã bị cấp phát lại.
+    Corrupted,
+}
+
 pub type Result<T> = std::result::Result<T, Error>;
 
 impl fmt::Display for Error {

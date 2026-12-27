@@ -6,6 +6,7 @@ publish.workspace = true
 
 [dependencies]
 fz-core = { path = "../fz-core" }
+fz-storage = { path = "../fz-storage" }
 
 [lints]
 workspace = true

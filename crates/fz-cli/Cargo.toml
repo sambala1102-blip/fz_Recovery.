@@ -12,6 +12,8 @@ path = "src/main.rs"
 fz-core = { path = "../fz-core" }
 fz-storage = { path = "../fz-storage" }
 fz-ntfs = { path = "../fz-ntfs" }
+fz-recycle-bin = { path = "../fz-recycle-bin" }
+fz-recovery = { path = "../fz-recovery" }
 
 [lints]
 workspace = true
