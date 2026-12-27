@@ -1,0 +1,17 @@
+[package]
+name = "fz-cli"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "fz"
+path = "src/main.rs"
+
+[dependencies]
+fz-core = { path = "../fz-core" }
+fz-storage = { path = "../fz-storage" }
+fz-ntfs = { path = "../fz-ntfs" }
+
+[lints]
+workspace = true

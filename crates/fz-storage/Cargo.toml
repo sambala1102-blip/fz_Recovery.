@@ -1,0 +1,11 @@
+[package]
+name = "fz-storage"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+fz-core = { path = "../fz-core" }
+
+[lints]
+workspace = true
