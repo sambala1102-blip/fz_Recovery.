@@ -35,7 +35,8 @@ for n in range(ROUNDS):
     with open(case, "wb") as f:
         f.write(data)
     for args in (["info", case], ["scan-recycle", case], ["scan-deleted", case],
-                 ["scan-volume", case], ["scan-partitions", case]):
+                 ["scan-volume", case], ["scan-partitions", case],
+                 ["scan-remnants", case]):
         try:
             p = subprocess.run([FZ, *args], capture_output=True, timeout=20)
             code = p.returncode

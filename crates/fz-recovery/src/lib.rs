@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use fz_core::{Error, Result, Status};
 use fz_ntfs::catalog::Catalog;
-use fz_ntfs::volume::Volume;
+use fz_ntfs::volume::{Data, Volume};
 
 /// Tên thư mục theo mức tin cậy; `None` nghĩa là không có gì đáng ghi ra.
 fn bucket(status: Status) -> Option<&'static str> {
@@ -92,20 +92,42 @@ pub fn write_file(
     let Some(data) = catalog.data(volume, record)? else {
         return Ok(None);
     };
-    let mut parts = match target.original_path {
-        Some(p) => safe_components(p),
-        None => vec![format!("record-{record}")],
+    let fallback = format!("record-{record}");
+    write_data(
+        volume,
+        &data,
+        &out.join(bucket),
+        target.original_path.unwrap_or(&fallback),
+    )
+    .map(Some)
+}
+
+/// Ghi dữ liệu đã định vị được, chỉ khi mức tin cậy cho phép.
+pub fn write_mapped(
+    volume: &Volume,
+    data: &Data,
+    status: Status,
+    path: &str,
+    out: &Path,
+) -> Result<Option<PathBuf>> {
+    let Some(bucket) = bucket(status) else {
+        return Ok(None);
     };
+    write_data(volume, data, &out.join(bucket), path).map(Some)
+}
+
+fn write_data(volume: &Volume, data: &Data, root: &Path, path: &str) -> Result<PathBuf> {
+    let mut parts = safe_components(path);
     let Some(name) = parts.pop() else {
         return Err(Error::Invalid("đường dẫn rỗng"));
     };
-    let mut dir = out.join(bucket);
+    let mut dir = root.to_path_buf();
     dir.extend(parts);
     fs::create_dir_all(&dir)?;
     let (path, mut file) = create_unique(&dir, &name)?;
-    volume.copy_data(&data, &mut file)?;
+    volume.copy_data(data, &mut file)?;
     file.flush()?;
-    Ok(Some(path))
+    Ok(path)
 }
 
 #[cfg(test)]

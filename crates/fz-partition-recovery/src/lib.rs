@@ -1,6 +1,8 @@
 //! Tìm volume NTFS (kể cả đã bị xóa khỏi bảng phân vùng) bằng cách quét boot sector.
 //! Mỗi giả thuyết được giữ riêng; không trộn dữ liệu giữa các phiên bản filesystem.
 
+pub mod remnant;
+
 use std::collections::BTreeMap;
 
 use fz_core::Result;

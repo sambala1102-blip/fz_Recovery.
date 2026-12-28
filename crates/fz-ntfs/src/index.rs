@@ -96,6 +96,20 @@ pub fn parse_record(buf: &mut [u8], dir: u64) -> Result<Vec<IndexEntry>> {
     Ok(out)
 }
 
+/// Như `parse_record` nhưng chưa biết thư mục sở hữu: lấy theo tham chiếu cha của entry đầu.
+pub fn parse_orphan_record(buf: &mut [u8]) -> Result<(u64, Vec<IndexEntry>)> {
+    if buf.get(..4) != Some(b"INDX".as_slice()) {
+        return Err(Error::Invalid("không có chữ ký INDX"));
+    }
+    apply_fixup(buf)?;
+    let first = u32_at(buf, 0x18)? as usize;
+    let parent_at = first.saturating_add(0x18).saturating_add(KEY);
+    let dir = record_number(u64_at(buf, parent_at)?);
+    let mut out = Vec::new();
+    walk(buf, 0x18, dir, &mut out)?;
+    Ok((dir, out))
+}
+
 #[cfg(test)]
 #[allow(clippy::arithmetic_side_effects)]
 mod tests {

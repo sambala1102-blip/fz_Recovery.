@@ -1,0 +1,631 @@
+//! Sau format: gom FILE record và INDX còn sót nằm ngoài $MFT hiện tại, dựng lại cây thư mục.
+//!
+//! Các record được nhóm theo vị trí gốc của $MFT chứa chúng. Hai nhóm chỉ được gộp khi cùng
+//! hình học đã kiểm chứng và không trùng số record.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+use fz_core::{u16_at, u32_at, Result, Status};
+use fz_ntfs::boot::BootSector;
+use fz_ntfs::catalog::{Bitmap, Catalog};
+use fz_ntfs::index;
+use fz_ntfs::name::{self, record_number, sequence, FileName, NAMESPACE_DOS};
+use fz_ntfs::record::{self, Body, ATTR_DATA, ATTR_FILE_NAME, ATTR_INDEX_ALLOCATION};
+use fz_ntfs::runs::{self, Run};
+use fz_ntfs::volume::{Data, Volume};
+use fz_storage::StorageReader;
+
+use crate::{Candidate, Level};
+
+const CHUNK: usize = 1 << 20;
+const STEP: usize = 512;
+const ROOT: u64 = 5;
+const FIRST_USER_RECORD: u64 = 24;
+const MAX_RECORDS: usize = 4_000_000;
+const MAX_DEPTH: usize = 256;
+const PROBES: usize = 64;
+const CLUSTERS: [u32; 8] = [4096, 512, 1024, 2048, 8192, 16384, 32768, 65536];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Geometry {
+    pub start: u64,
+    pub cluster_size: u32,
+    /// Có thư mục cũ mà data run dẫn đúng tới INDX của chính nó.
+    pub verified: bool,
+}
+
+#[derive(Debug)]
+pub struct RemnantFile {
+    pub status: Status,
+    pub path: String,
+    pub path_complete: bool,
+    pub size: Option<u64>,
+    pub record: u64,
+    pub data: Option<Data>,
+    pub note: &'static str,
+}
+
+#[derive(Debug)]
+pub struct RemnantFs {
+    pub geometry: Option<Geometry>,
+    pub record_size: u32,
+    pub files: Vec<RemnantFile>,
+}
+
+impl RemnantFs {
+    /// Volume ảo để đọc dữ liệu. Không có hình học thì chỉ đọc được dữ liệu resident.
+    pub fn volume<'a>(&self, source: &'a dyn StorageReader) -> Option<Volume<'a>> {
+        let (start, cluster) = self
+            .geometry
+            .map_or((0, 4096), |g| (g.start, g.cluster_size));
+        Some(Volume::without_mft(
+            source,
+            start,
+            virtual_boot(source, start, cluster, self.record_size)?,
+        ))
+    }
+}
+
+pub struct RemnantReport {
+    /// Offset các volume còn mở được bình thường; record của chúng không nằm trong kết quả.
+    pub current_volumes: Vec<u64>,
+    pub filesystems: Vec<RemnantFs>,
+}
+
+fn virtual_boot(
+    source: &dyn StorageReader,
+    start: u64,
+    cluster_size: u32,
+    record_size: u32,
+) -> Option<BootSector> {
+    Some(BootSector {
+        bytes_per_sector: 512,
+        cluster_size,
+        total_sectors: source.len().checked_sub(start)? / 512,
+        mft_lcn: 0,
+        mft_mirror_lcn: 0,
+        record_size,
+        index_record_size: 4096,
+        serial: 0,
+    })
+}
+
+fn total_clusters(source: &dyn StorageReader, start: u64, cluster: u32) -> u64 {
+    source
+        .len()
+        .saturating_sub(start)
+        .checked_div(u64::from(cluster))
+        .unwrap_or(0)
+}
+
+enum RawData {
+    Resident(Vec<u8>),
+    Mapped {
+        first_vcn: u64,
+        size: u64,
+        initialized: u64,
+        mapping: Vec<u8>,
+    },
+}
+
+struct Raw {
+    sequence: u16,
+    in_use: bool,
+    is_directory: bool,
+    base: u64,
+    name: Option<FileName>,
+    data: Vec<RawData>,
+    index: Option<Vec<u8>>,
+    unsupported: bool,
+}
+
+fn raw_record(buf: &[u8]) -> Result<Raw> {
+    let rec = record::parse(buf)?;
+    let mut raw = Raw {
+        sequence: rec.sequence,
+        in_use: rec.in_use,
+        is_directory: rec.is_directory,
+        base: rec.base,
+        name: None,
+        data: Vec::new(),
+        index: None,
+        unsupported: false,
+    };
+    for a in &rec.attributes {
+        match (a.type_code, a.named, &a.body) {
+            (ATTR_FILE_NAME, _, Body::Resident(v)) => {
+                if let Ok(n) = name::parse(v) {
+                    if raw.name.is_none() || n.namespace != NAMESPACE_DOS {
+                        raw.name = Some(n);
+                    }
+                }
+            }
+            (ATTR_DATA, false, _) if a.flags & 0x40FF != 0 => raw.unsupported = true,
+            (ATTR_DATA, false, Body::Resident(v)) => raw.data.push(RawData::Resident(v.to_vec())),
+            (
+                ATTR_DATA,
+                false,
+                Body::NonResident {
+                    first_vcn,
+                    data_size,
+                    initialized_size,
+                    mapping,
+                    ..
+                },
+            ) => raw.data.push(RawData::Mapped {
+                first_vcn: *first_vcn,
+                size: *data_size,
+                initialized: *initialized_size,
+                mapping: mapping.to_vec(),
+            }),
+            (ATTR_INDEX_ALLOCATION, _, Body::NonResident { mapping, .. }) => {
+                raw.index = Some(mapping.to_vec());
+            }
+            _ => {}
+        }
+    }
+    Ok(raw)
+}
+
+/// Volume còn đang mở được: phải loại record của nó ra và biết nó đang dùng cluster nào.
+struct Current {
+    start: u64,
+    end: u64,
+    cluster: u64,
+    mft: Vec<(u64, u64)>,
+    bitmap: Option<Bitmap>,
+    names: HashSet<(u64, u64, String)>,
+}
+
+fn current_volumes(source: &dyn StorageReader, candidates: &[Candidate]) -> Vec<Current> {
+    let mut found = Vec::new();
+    for c in candidates.iter().filter(|c| c.level() == Level::Confirmed) {
+        let Some(at) = c.boot_at() else { continue };
+        let mut sector = [0u8; 512];
+        if source.read_exact_at(at, &mut sector).is_err() {
+            continue;
+        }
+        let Ok(volume) =
+            BootSector::parse(&sector).and_then(|boot| Volume::open_with(source, c.start, boot))
+        else {
+            continue;
+        };
+        let catalog = Catalog::scan(&volume);
+        let names = catalog
+            .entries
+            .values()
+            .filter_map(|e| {
+                let n = e.name.as_ref()?;
+                Some((e.number, record_number(n.parent), n.name.clone()))
+            })
+            .collect();
+        found.push(Current {
+            start: c.start,
+            end: c.start.saturating_add(c.size()),
+            cluster: u64::from(volume.boot.cluster_size),
+            mft: volume.mft_extents(),
+            bitmap: Bitmap::load(&volume, &catalog).ok(),
+            names,
+        });
+    }
+    found
+}
+
+/// Byte `[at, at + len)` có đang được volume hiện tại nào cấp phát không.
+fn in_use_now(current: &[Current], at: u64, len: u64) -> bool {
+    current.iter().any(|v| {
+        let from = at.max(v.start);
+        let to = at.saturating_add(len).min(v.end);
+        let (Some(bitmap), true) = (&v.bitmap, from < to) else {
+            return false;
+        };
+        let first = from.saturating_sub(v.start).checked_div(v.cluster);
+        let last = to
+            .saturating_sub(v.start)
+            .saturating_sub(1)
+            .checked_div(v.cluster);
+        match (first, last) {
+            (Some(a), Some(b)) => (a..=b).any(|c| bitmap.is_set(c)),
+            _ => false,
+        }
+    })
+}
+
+/// Khoá nhóm: (vị trí của record số 0, kích thước record).
+type Group = BTreeMap<u64, Raw>;
+/// Tên lấy từ INDX theo tham chiếu (record + sequence). `None` là mâu thuẫn.
+type Names = HashMap<u64, Option<(u64, String)>>;
+
+struct Scan {
+    groups: BTreeMap<(u64, u32), Group>,
+    names: Names,
+}
+
+fn read_structure(source: &dyn StorageReader, at: u64, header: &[u8]) -> Option<Vec<u8>> {
+    let count = usize::from(u16_at(header, 6).ok()?);
+    let len = count.checked_sub(1)?.checked_mul(STEP)?;
+    if !(1024..=65536).contains(&len) || !len.is_power_of_two() {
+        return None;
+    }
+    let mut buf = vec![0u8; len];
+    source.read_exact_at(at, &mut buf).ok()?;
+    Some(buf)
+}
+
+fn sweep(
+    source: &dyn StorageReader,
+    current: &[Current],
+    progress: &mut dyn FnMut(u64, u64),
+) -> Scan {
+    let mut scan = Scan {
+        groups: BTreeMap::new(),
+        names: HashMap::new(),
+    };
+    let total = source.len();
+    let mut chunk = vec![0u8; CHUNK];
+    let mut offset = 0u64;
+    let mut records = 0usize;
+    while offset < total {
+        let len = usize::try_from(total.saturating_sub(offset))
+            .unwrap_or(CHUNK)
+            .min(CHUNK);
+        let Some(part) = chunk.get_mut(..len) else {
+            break;
+        };
+        if source.read_exact_at(offset, part).is_ok() {
+            for (i, s) in part.as_chunks::<STEP>().0.iter().enumerate() {
+                let is_file = s.starts_with(b"FILE");
+                if !is_file && !s.starts_with(b"INDX") {
+                    continue;
+                }
+                let at = offset.saturating_add((i.saturating_mul(STEP)) as u64);
+                let Some(mut buf) = read_structure(source, at, s) else {
+                    continue;
+                };
+                if !is_file {
+                    add_names(&mut scan.names, current, &mut buf);
+                    continue;
+                }
+                let inside_current = current
+                    .iter()
+                    .any(|v| v.mft.iter().any(|&(a, b)| (a..b).contains(&at)));
+                if inside_current || records >= MAX_RECORDS {
+                    continue;
+                }
+                // Số record chỉ được ghi từ NTFS 3.1 (USA bắt đầu từ 0x30).
+                if u16_at(&buf, 4).map_or(true, |usa| usa < 0x30)
+                    || record::apply_fixup(&mut buf).is_err()
+                {
+                    continue;
+                }
+                let (Ok(number), Ok(raw)) = (u32_at(&buf, 0x2C), raw_record(&buf)) else {
+                    continue;
+                };
+                let number = u64::from(number);
+                let size = buf.len() as u64;
+                let Some(base) = number.checked_mul(size).and_then(|o| at.checked_sub(o)) else {
+                    continue;
+                };
+                records = records.saturating_add(1);
+                scan.groups
+                    .entry((base, size as u32))
+                    .or_default()
+                    .insert(number, raw);
+            }
+        }
+        offset = offset.saturating_add(len as u64);
+        progress(offset, total);
+    }
+    scan
+}
+
+fn add_names(names: &mut Names, current: &[Current], buf: &mut [u8]) {
+    let Ok((dir, entries)) = index::parse_orphan_record(buf) else {
+        return;
+    };
+    for e in entries {
+        let n = e.file_name;
+        let number = record_number(e.reference);
+        if n.namespace == NAMESPACE_DOS
+            || number < FIRST_USER_RECORD
+            || current
+                .iter()
+                .any(|v| v.names.contains(&(number, dir, n.name.clone())))
+        {
+            continue;
+        }
+        let value = (n.parent, n.name);
+        names
+            .entry(e.reference)
+            .and_modify(|old| {
+                if old.as_ref() != Some(&value) {
+                    *old = None;
+                }
+            })
+            .or_insert_with(|| Some(value.clone()));
+    }
+}
+
+/// Số thư mục mà run đầu tiên dẫn tới đúng INDX của nó theo giả thuyết này.
+fn verified_dirs(source: &dyn StorageReader, group: &Group, start: u64, cluster: u32) -> usize {
+    let clusters = total_clusters(source, start, cluster);
+    group
+        .iter()
+        .filter_map(|(n, r)| Some((*n, r.index.as_ref()?)))
+        .take(PROBES)
+        .filter(|(number, mapping)| {
+            let Some(at) = runs::decode(mapping, 0, clusters)
+                .ok()
+                .and_then(|r| r.first().and_then(|r| r.lcn))
+                .and_then(|lcn| lcn.checked_mul(u64::from(cluster)))
+                .and_then(|o| o.checked_add(start))
+            else {
+                return false;
+            };
+            let mut buf = vec![0u8; 4096];
+            source.read_exact_at(at, &mut buf).is_ok()
+                && index::parse_record(&mut buf, *number).is_ok_and(|e| !e.is_empty())
+        })
+        .count()
+}
+
+fn geometry(
+    source: &dyn StorageReader,
+    group: &Group,
+    base: u64,
+    candidates: &[Candidate],
+    starts: &BTreeSet<u64>,
+) -> Option<Geometry> {
+    let sizes: BTreeSet<u32> = candidates
+        .iter()
+        .map(|c| c.boot.cluster_size)
+        .chain(CLUSTERS)
+        .collect();
+    let (mut best, mut score, mut tie) = (None, 0usize, false);
+    for &start in starts.iter().filter(|&&s| s <= base) {
+        for &cluster in &sizes {
+            let n = verified_dirs(source, group, start, cluster);
+            if n > score {
+                (best, score, tie) = (Some((start, cluster)), n, false);
+            } else if n == score && n > 0 {
+                tie = true;
+            }
+        }
+    }
+    if let (Some((start, cluster_size)), false) = (best, tie) {
+        return Some(Geometry {
+            start,
+            cluster_size,
+            verified: true,
+        });
+    }
+    // Không kiểm được: chỉ nhận boot sector đặt $MFT đúng vị trí này.
+    candidates
+        .iter()
+        .find(|c| {
+            c.boot
+                .mft_lcn
+                .checked_mul(u64::from(c.boot.cluster_size))
+                .and_then(|o| o.checked_add(c.start))
+                == Some(base)
+        })
+        .map(|c| Geometry {
+            start: c.start,
+            cluster_size: c.boot.cluster_size,
+            verified: false,
+        })
+}
+
+fn path_of(group: &Group, names: &Names, number: u64, own: &FileName) -> (String, bool) {
+    let mut parts = vec![own.name.clone()];
+    let mut reference = own.parent;
+    let mut seen = HashSet::from([number]);
+    let complete = loop {
+        let n = record_number(reference);
+        if n == ROOT {
+            break true;
+        }
+        if !seen.insert(n) || parts.len() >= MAX_DEPTH {
+            break false;
+        }
+        let wanted = sequence(reference);
+        let from_record = group
+            .get(&n)
+            .filter(|d| {
+                d.is_directory
+                    && (d.sequence == wanted || (!d.in_use && d.sequence == wanted.wrapping_add(1)))
+            })
+            .and_then(|d| d.name.as_ref())
+            .map(|f| (f.parent, f.name.clone()));
+        let found = from_record.or_else(|| names.get(&reference).cloned().flatten());
+        let Some((parent, name)) = found else {
+            // Giữ các file cùng thư mục đứng cạnh nhau dù không biết tên thư mục.
+            parts.push(format!("dir-{n}"));
+            break false;
+        };
+        parts.push(name);
+        reference = parent;
+    };
+    if !complete {
+        parts.push(fz_metadata_recovery::ORPHAN.to_string());
+    }
+    parts.reverse();
+    (parts.join("\\"), complete)
+}
+
+/// Gộp $DATA từ base record và extension record. `clusters == None`: chưa biết hình học.
+fn data_of(group: &Group, number: u64, record: &Raw, clusters: Option<u64>) -> Option<Data> {
+    let extensions = group.iter().filter(|(_, r)| {
+        let seq = sequence(r.base);
+        r.base != 0
+            && record_number(r.base) == number
+            && (seq == record.sequence
+                || (!record.in_use && seq.wrapping_add(1) == record.sequence))
+    });
+    let mut all: Vec<Run> = Vec::new();
+    let mut sizes = None;
+    for piece in record
+        .data
+        .iter()
+        .chain(extensions.flat_map(|(_, r)| &r.data))
+    {
+        match piece {
+            RawData::Resident(v) => return Some(Data::Resident(v.clone())),
+            RawData::Mapped {
+                first_vcn,
+                size,
+                initialized,
+                mapping,
+            } => {
+                if *first_vcn == 0 {
+                    sizes = Some((*size, *initialized));
+                }
+                // Chưa biết hình học: giữ kích thước, bỏ run.
+                if let Some(total) = clusters {
+                    all.extend(runs::decode(mapping, *first_vcn, total).ok()?);
+                }
+            }
+        }
+    }
+    all.sort_by_key(|r| r.vcn);
+    sizes.map(|(size, initialized)| Data::Mapped {
+        runs: all,
+        size,
+        initialized,
+    })
+}
+
+fn assess(
+    volume: &Volume,
+    current: &[Current],
+    geometry: Option<Geometry>,
+    start: u64,
+    data: &Data,
+) -> (Status, &'static str) {
+    let Data::Mapped { runs, size, .. } = data else {
+        return (Status::Complete, "nội dung nằm trong record cũ còn nguyên");
+    };
+    let Some(geometry) = geometry else {
+        return (Status::MetadataOnly, "chưa xác định được vị trí volume cũ");
+    };
+    if volume.recoverable_len(data) < *size {
+        return (Status::Partial, "thiếu data run");
+    }
+    let cluster = u64::from(geometry.cluster_size);
+    let (mut used, mut all) = (0u64, 0u64);
+    for run in runs {
+        let Some(lcn) = run.lcn else { continue };
+        for c in lcn..lcn.saturating_add(run.clusters) {
+            all = all.saturating_add(1);
+            let at = c.saturating_mul(cluster).saturating_add(start);
+            if in_use_now(current, at, cluster) {
+                used = used.saturating_add(1);
+            }
+        }
+    }
+    if used > 0 && used == all {
+        (
+            Status::Corrupted,
+            "filesystem hiện tại đã cấp phát toàn bộ cluster",
+        )
+    } else if used > 0 {
+        (
+            Status::Partial,
+            "filesystem hiện tại đã cấp phát một phần cluster",
+        )
+    } else if geometry.verified {
+        (
+            Status::Unverified,
+            "không chứng minh được là chưa bị ghi đè",
+        )
+    } else {
+        (
+            Status::Unverified,
+            "vị trí volume cũ chỉ là giả định theo boot sector",
+        )
+    }
+}
+
+/// Quét toàn bộ nguồn hai lượt: tìm volume, rồi gom record còn sót.
+pub fn scan(
+    source: &dyn StorageReader,
+    progress: &mut dyn FnMut(u64, u64),
+) -> Result<RemnantReport> {
+    let report = crate::scan(source, progress)?;
+    let current = current_volumes(source, &report.candidates);
+    let mut found = sweep(source, &current, progress);
+    // Nhóm chỉ có file hệ thống (ví dụ $MFTMirr) không có gì để khôi phục.
+    found
+        .groups
+        .retain(|_, g| g.keys().any(|&n| n >= FIRST_USER_RECORD));
+
+    let starts: BTreeSet<u64> = report
+        .candidates
+        .iter()
+        .map(|c| c.start)
+        .chain(report.table.iter().map(|p| p.start))
+        .chain([0])
+        .collect();
+    let mut merged: Vec<(Option<Geometry>, u32, Group)> = Vec::new();
+    for ((base, record_size), group) in found.groups {
+        let shape = geometry(source, &group, base, &report.candidates, &starts);
+        let target = merged.iter_mut().find(|(g, size, have)| {
+            *g == shape
+                && shape.is_some_and(|s| s.verified)
+                && *size == record_size
+                && group.keys().all(|k| !have.contains_key(k))
+        });
+        match target {
+            Some((_, _, have)) => have.extend(group),
+            None => merged.push((shape, record_size, group)),
+        }
+    }
+
+    let mut filesystems = Vec::new();
+    for (shape, record_size, group) in merged {
+        let mut fs = RemnantFs {
+            geometry: shape,
+            record_size,
+            files: Vec::new(),
+        };
+        let Some(volume) = fs.volume(source) else {
+            continue;
+        };
+        let start = shape.map_or(0, |g| g.start);
+        let clusters = shape.map(|g| total_clusters(source, g.start, g.cluster_size));
+        for (&number, raw) in &group {
+            if raw.base != 0 || raw.is_directory || number < FIRST_USER_RECORD {
+                continue;
+            }
+            let (path, path_complete) = match &raw.name {
+                Some(n) => path_of(&group, &found.names, number, n),
+                None => (
+                    format!("{}\\record-{number}", fz_metadata_recovery::ORPHAN),
+                    false,
+                ),
+            };
+            let data = data_of(&group, number, raw, clusters);
+            let (status, note) = match &data {
+                _ if raw.unsupported => (Status::MetadataOnly, "file nén hoặc EFS chưa hỗ trợ"),
+                None => (Status::MetadataOnly, "không đọc được $DATA"),
+                Some(d) => assess(&volume, &current, shape, start, d),
+            };
+            fs.files.push(RemnantFile {
+                status,
+                path,
+                path_complete,
+                size: data.as_ref().map(Data::size),
+                record: number,
+                data: data.filter(|_| status != Status::MetadataOnly),
+                note,
+            });
+        }
+        if !fs.files.is_empty() {
+            filesystems.push(fs);
+        }
+    }
+    Ok(RemnantReport {
+        current_volumes: current.iter().map(|c| c.start).collect(),
+        filesystems,
+    })
+}

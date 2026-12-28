@@ -73,6 +73,30 @@ impl<'a> Volume<'a> {
         })
     }
 
+    /// Volume không có $MFT dùng được, chỉ để đọc data run theo hình học cho trước.
+    pub fn without_mft(source: &'a dyn StorageReader, start: u64, boot: BootSector) -> Self {
+        Self {
+            source,
+            start,
+            boot,
+            mft: Vec::new(),
+            record_count: 0,
+            mft_truncated: false,
+        }
+    }
+
+    /// Các khoảng byte tuyệt đối [đầu, cuối) mà $MFT đang chiếm.
+    pub fn mft_extents(&self) -> Vec<(u64, u64)> {
+        let cluster = u64::from(self.boot.cluster_size);
+        self.mft
+            .iter()
+            .filter_map(|r| {
+                let at = r.lcn?.checked_mul(cluster)?.checked_add(self.start)?;
+                Some((at, at.checked_add(r.clusters.checked_mul(cluster)?)?))
+            })
+            .collect()
+    }
+
     /// Đọc record đã áp dụng fixup. `Ok(None)` nếu slot chưa từng là FILE record.
     pub fn read_record(&self, number: u64) -> Result<Option<Vec<u8>>> {
         let size = self.boot.record_size;

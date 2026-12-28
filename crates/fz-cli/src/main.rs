@@ -13,6 +13,8 @@ use fz_storage::{ImageReader, StorageReader};
 const USAGE: &str = "cách dùng:
   fz info <image> [--offset N]
   fz scan-partitions <image>
+  fz scan-remnants <image>
+  fz recover-remnants <image> --output <thư mục>
   fz scan-volume <image> [--offset N]
   fz recover-volume <image> --output <thư mục> [--offset N]
   fz scan-recycle <image> [--offset N]
@@ -38,6 +40,8 @@ fn main() -> ExitCode {
     let result = match (words.as_slice(), &output) {
         (&["info", path], None) => info(path, offset),
         (&["scan-partitions", path], None) => partitions(path),
+        (&["scan-remnants", path], None) => remnants(path, None),
+        (&["recover-remnants", path], Some(out)) => remnants(path, Some(Path::new(out))),
         (&["scan-recycle", path], None) => recycle(path, at, None),
         (&["recover-recycle", path], Some(out)) => recycle(path, at, Some(Path::new(out))),
         (&["scan-deleted", path], None) => files(path, at, fz_metadata_recovery::scan, None),
@@ -113,6 +117,53 @@ struct Location {
     offset: u64,
     /// Đọc boot sector ở đây thay vì tại `offset`.
     boot_at: Option<u64>,
+}
+
+fn remnants(path: &str, output: Option<&Path>) -> Result<()> {
+    let source = ImageReader::open(path)?;
+    let report = fz_partition_recovery::remnant::scan(&source, &mut |done, total| {
+        eprint!("\rđã quét {}/{} MiB", done >> 20, total >> 20);
+    })?;
+    eprintln!();
+    for start in &report.current_volumes {
+        println!("volume đang mở được tại offset {start}: dùng scan-volume / scan-deleted");
+    }
+    for (i, fs) in report.filesystems.iter().enumerate() {
+        match &fs.geometry {
+            Some(g) => println!(
+                "fs{i}\toffset={}\tcluster={}\t{}",
+                g.start,
+                g.cluster_size,
+                if g.verified {
+                    "đã kiểm bằng INDX"
+                } else {
+                    "giả định theo boot sector"
+                }
+            ),
+            None => println!("fs{i}\tchưa xác định được vị trí volume"),
+        }
+        let volume = fs.volume(&source);
+        for f in &fs.files {
+            println!(
+                "{:?}\t{}\t{}\t{}",
+                f.status,
+                f.size.map_or("?".to_string(), |s| s.to_string()),
+                f.path,
+                f.note
+            );
+            let (Some(out), Some(volume), Some(data)) = (output, &volume, &f.data) else {
+                continue;
+            };
+            // Mỗi filesystem một thư mục riêng, không trộn.
+            let out = out.join(format!("fs{i}"));
+            if let Err(e) = fz_recovery::write_mapped(volume, data, f.status, &f.path, &out) {
+                eprintln!("fz: không ghi được: {e}");
+            }
+        }
+    }
+    let total: usize = report.filesystems.iter().map(|f| f.files.len()).sum();
+    println!("tổng: {total} file còn sót");
+    Ok(())
 }
 
 fn partitions(path: &str) -> Result<()> {

@@ -187,7 +187,7 @@ impl Bitmap {
         Ok(Self(bytes))
     }
 
-    fn is_set(&self, cluster: u64) -> bool {
+    pub fn is_set(&self, cluster: u64) -> bool {
         usize::try_from(cluster / 8)
             .ok()
             .and_then(|i| self.0.get(i))
