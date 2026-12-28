@@ -79,6 +79,8 @@ def recover(image, work, label):
     files = {}
     for base, _, names in os.walk(out):
         for n in names:
+            if n == "fz-report.csv":
+                continue
             path = os.path.join(base, n)
             fs, bucket, *rel = os.path.relpath(path, out).split(os.sep)
             files[(fs, bucket, "\\".join(rel))] = sha(read(path))
