@@ -13,13 +13,25 @@ jobs:
     runs-on: windows-latest
     env:
       RUSTFLAGS: -C target-feature=+crt-static
+    # Tên repo kết thúc bằng dấu chấm, Windows không tạo được thư mục workspace mặc định,
+    # nên tải mã và build trong runner.temp.
     steps:
-      - uses: actions/checkout@v4
+      - name: Tải mã
+        working-directory: ${{ runner.temp }}
+        run: |
+          git init -q src
+          cd src
+          git fetch -q --depth=1 "${{ github.server_url }}/${{ github.repository }}" "${{ github.sha }}"
+          if ($LASTEXITCODE) { exit 1 }
+          git checkout -q FETCH_HEAD
       - name: Toolchain
+        working-directory: ${{ runner.temp }}/src
         run: rustup show
       - name: Build fz.exe
+        working-directory: ${{ runner.temp }}/src
         run: cargo build --release --locked -p fz-cli
       - name: Đóng gói
+        working-directory: ${{ runner.temp }}/src
         run: |
           New-Item -ItemType Directory dist | Out-Null
           Copy-Item target/release/fz.exe, README.md dist/
@@ -27,6 +39,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: fz-windows-x64
-          path: dist/
+          path: ${{ runner.temp }}/src/dist/
       - name: Unit test trên Windows
+        working-directory: ${{ runner.temp }}/src
         run: cargo test --workspace --locked
