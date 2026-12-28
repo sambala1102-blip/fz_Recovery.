@@ -1,12 +1,13 @@
 //! FILE record: Update Sequence Array (fixup), header và danh sách attribute.
 
-use fz_core::{u16_at, u32_at, u64_at, u8_at, Error, Result};
+use fz_core::{u16_at, u32_at, u64_at, u8_at, Error, Result, Times};
 
 use crate::runs::{self, Run};
 
 /// NTFS áp dụng fixup theo bước 512 byte, kể cả khi sector là 4096 byte.
 const STRIDE: usize = 512;
 
+pub const ATTR_STANDARD_INFORMATION: u32 = 0x10;
 pub const ATTR_FILE_NAME: u32 = 0x30;
 pub const ATTR_DATA: u32 = 0x80;
 pub const ATTR_INDEX_ROOT: u32 = 0x90;
@@ -60,6 +61,8 @@ pub enum Body<'a> {
     Resident(&'a [u8]),
     NonResident {
         first_vcn: u64,
+        /// log2 số cluster của một đơn vị nén (0: không nén).
+        compression_unit: u8,
         allocated_size: u64,
         data_size: u64,
         initialized_size: u64,
@@ -67,7 +70,39 @@ pub enum Body<'a> {
     },
 }
 
+impl Record<'_> {
+    /// Thời gian tạo và sửa đổi từ $STANDARD_INFORMATION.
+    pub fn times(&self) -> Option<Times> {
+        self.attributes.iter().find_map(|a| match a.body {
+            Body::Resident(v) if a.type_code == ATTR_STANDARD_INFORMATION => Some(Times {
+                created: u64_at(v, 0).ok()?,
+                modified: u64_at(v, 8).ok()?,
+            }),
+            _ => None,
+        })
+    }
+}
+
 impl Attribute<'_> {
+    /// Số cluster của một đơn vị nén; 0 nếu không nén. Lỗi nếu mã hoá hoặc kiểu nén lạ.
+    pub fn compression(&self, cluster_size: u32) -> Result<u32> {
+        if self.flags & 0x4000 != 0 {
+            return Err(Error::Invalid("file mã hoá EFS chưa hỗ trợ"));
+        }
+        let Body::NonResident {
+            compression_unit, ..
+        } = self.body
+        else {
+            return Ok(0);
+        };
+        match self.flags & 0x00FF {
+            0 => Ok(0),
+            // NTFS chỉ nén LZNT1 với cluster tối đa 4 KiB, đơn vị 16 cluster.
+            1 if cluster_size <= 4096 && compression_unit == 4 => Ok(16),
+            _ => Err(Error::Invalid("kiểu nén chưa hỗ trợ")),
+        }
+    }
+
     pub fn runs(&self, total_clusters: u64) -> Result<Vec<Run>> {
         match self.body {
             Body::NonResident {
@@ -127,6 +162,7 @@ pub fn parse(buf: &[u8]) -> Result<Record<'_>> {
             }
             1 => Body::NonResident {
                 first_vcn: u64_at(a, 0x10)?,
+                compression_unit: u8_at(a, 0x22)?,
                 allocated_size: u64_at(a, 0x28)?,
                 data_size: u64_at(a, 0x30)?,
                 initialized_size: u64_at(a, 0x38)?,

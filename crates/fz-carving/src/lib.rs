@@ -3,11 +3,15 @@
 //! Kết quả chỉ là nội dung: không có tên, đường dẫn, và không bao giờ được coi là `Complete`.
 
 mod jpeg;
+mod mp4;
 mod pdf;
 mod png;
 mod window;
 mod zip;
 
+use std::io::Write;
+
+use fz_core::{Error, Result};
 use fz_storage::StorageReader;
 pub use window::Window;
 
@@ -27,15 +31,55 @@ pub struct Carved {
     pub offset: u64,
     pub extension: &'static str,
     pub validation: Validation,
-    pub data: Vec<u8>,
+    pub content: Content,
     pub note: &'static str,
+}
+
+/// Nội dung tìm được: đã ghép trong RAM, hoặc một đoạn liên tục trên nguồn (file lớn).
+#[derive(Debug)]
+pub enum Content {
+    Bytes(Vec<u8>),
+    Range { offset: u64, len: u64 },
+}
+
+impl Content {
+    pub fn len(&self) -> u64 {
+        match self {
+            Content::Bytes(v) => v.len() as u64,
+            Content::Range { len, .. } => *len,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn write_to(&self, source: &dyn StorageReader, out: &mut dyn Write) -> Result<()> {
+        match self {
+            Content::Bytes(v) => out.write_all(v)?,
+            Content::Range { offset, len } => {
+                let mut buf = vec![0u8; CHUNK];
+                let mut done = 0u64;
+                while done < *len {
+                    let n = usize::try_from(len.saturating_sub(done))
+                        .unwrap_or(CHUNK)
+                        .min(CHUNK);
+                    let part = buf.get_mut(..n).ok_or(Error::Invalid("vị trí buffer"))?;
+                    source.read_exact_at(offset.saturating_add(done), part)?;
+                    out.write_all(part)?;
+                    done = done.saturating_add(n as u64);
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Một định dạng nhận ra được tại vị trí đang xét.
 pub(crate) struct Found {
     pub extension: &'static str,
     pub validation: Validation,
-    pub data: Vec<u8>,
+    pub content: Content,
     pub note: &'static str,
     /// Số byte liên tục đã dùng tính từ đầu; 0 nếu file ghép từ nhiều mảnh.
     pub consumed: u64,
@@ -60,6 +104,8 @@ fn identify(window: &mut Window, options: &Options, head: &[u8]) -> Option<Found
         jpeg::carve(window)
     } else if head.starts_with(b"PK\x03\x04") {
         zip::carve(window)
+    } else if head.get(4..8) == Some(b"ftyp".as_slice()) {
+        mp4::carve(window.source(), window.start())
     } else if head.starts_with(b"%PDF-") {
         pdf::carve(window)
     } else {
@@ -98,7 +144,7 @@ pub fn carve(source: &dyn StorageReader, options: &Options, found: &mut dyn FnMu
                     offset: at,
                     extension: f.extension,
                     validation: f.validation,
-                    data: f.data,
+                    content: f.content,
                     note: f.note,
                 });
             }

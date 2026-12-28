@@ -3,6 +3,7 @@
 pub mod boot;
 pub mod catalog;
 pub mod index;
+pub mod lznt1;
 pub mod name;
 pub mod record;
 pub mod runs;

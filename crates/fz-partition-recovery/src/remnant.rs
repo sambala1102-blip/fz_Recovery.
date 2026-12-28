@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use fz_core::{u16_at, u32_at, Result, Status};
+use fz_core::{u16_at, u32_at, Result, Status, Times};
 use fz_ntfs::boot::BootSector;
 use fz_ntfs::catalog::{Bitmap, Catalog};
 use fz_ntfs::index;
@@ -42,6 +42,7 @@ pub struct RemnantFile {
     pub size: Option<u64>,
     pub record: u64,
     pub data: Option<Data>,
+    pub times: Option<Times>,
     pub note: &'static str,
 }
 
@@ -104,6 +105,7 @@ enum RawData {
         first_vcn: u64,
         size: u64,
         initialized: u64,
+        unit: u32,
         mapping: Vec<u8>,
     },
 }
@@ -117,6 +119,7 @@ struct Raw {
     data: Vec<RawData>,
     index: Option<Vec<u8>>,
     unsupported: bool,
+    times: Option<Times>,
 }
 
 fn raw_record(buf: &[u8]) -> Result<Raw> {
@@ -130,6 +133,7 @@ fn raw_record(buf: &[u8]) -> Result<Raw> {
         data: Vec::new(),
         index: None,
         unsupported: false,
+        times: rec.times(),
     };
     for a in &rec.attributes {
         match (a.type_code, a.named, &a.body) {
@@ -140,7 +144,7 @@ fn raw_record(buf: &[u8]) -> Result<Raw> {
                     }
                 }
             }
-            (ATTR_DATA, false, _) if a.flags & 0x40FF != 0 => raw.unsupported = true,
+            (ATTR_DATA, false, _) if a.compression(4096).is_err() => raw.unsupported = true,
             (ATTR_DATA, false, Body::Resident(v)) => raw.data.push(RawData::Resident(v.to_vec())),
             (
                 ATTR_DATA,
@@ -156,6 +160,7 @@ fn raw_record(buf: &[u8]) -> Result<Raw> {
                 first_vcn: *first_vcn,
                 size: *data_size,
                 initialized: *initialized_size,
+                unit: a.compression(4096).unwrap_or(0),
                 mapping: mapping.to_vec(),
             }),
             (ATTR_INDEX_ALLOCATION, _, Body::NonResident { mapping, .. }) => {
@@ -464,6 +469,7 @@ fn data_of(group: &Group, number: u64, record: &Raw, clusters: Option<u64>) -> O
     });
     let mut all: Vec<Run> = Vec::new();
     let mut sizes = None;
+    let mut compressed = 0;
     for piece in record
         .data
         .iter()
@@ -475,10 +481,12 @@ fn data_of(group: &Group, number: u64, record: &Raw, clusters: Option<u64>) -> O
                 first_vcn,
                 size,
                 initialized,
+                unit,
                 mapping,
             } => {
                 if *first_vcn == 0 {
                     sizes = Some((*size, *initialized));
+                    compressed = *unit;
                 }
                 // Chưa biết hình học: giữ kích thước, bỏ run.
                 if let Some(total) = clusters {
@@ -492,6 +500,7 @@ fn data_of(group: &Group, number: u64, record: &Raw, clusters: Option<u64>) -> O
         runs: all,
         size,
         initialized,
+        unit: compressed,
     })
 }
 
@@ -606,7 +615,10 @@ pub fn scan(
             };
             let data = data_of(&group, number, raw, clusters);
             let (status, note) = match &data {
-                _ if raw.unsupported => (Status::MetadataOnly, "file nén hoặc EFS chưa hỗ trợ"),
+                _ if raw.unsupported => (
+                    Status::MetadataOnly,
+                    "file mã hoá EFS hoặc kiểu nén chưa hỗ trợ",
+                ),
                 None => (Status::MetadataOnly, "không đọc được $DATA"),
                 Some(d) => assess(&volume, &current, shape, start, d),
             };
@@ -617,6 +629,7 @@ pub fn scan(
                 size: data.as_ref().map(Data::size),
                 record: number,
                 data: data.filter(|_| status != Status::MetadataOnly),
+                times: raw.times,
                 note,
             });
         }

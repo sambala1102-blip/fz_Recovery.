@@ -21,6 +21,10 @@ impl<'a> Window<'a> {
         }
     }
 
+    pub fn source(&self) -> &'a dyn StorageReader {
+        self.source
+    }
+
     pub fn start(&self) -> u64 {
         self.start
     }

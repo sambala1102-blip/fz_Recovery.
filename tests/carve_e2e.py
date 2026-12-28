@@ -68,6 +68,13 @@ def pdf():
     return body + b"xref\n0 1\n0000000000 65535 f \ntrailer\n<< /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % xref
 
 
+def video(work, name, *extra):
+    path = os.path.join(work, name)
+    run("ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=duration=2:size=320x240:rate=25",
+        "-c:v", "mpeg4", *extra, path)
+    return read(path)
+
+
 def carve(image, work, label, *extra):
     out = os.path.join(work, "out-" + label)
     before = sha(read(image))
@@ -103,6 +110,9 @@ def main():
             "xlsx luồng": archive(["[Content_Types].xml", "xl/workbook.xml"], zipfile.ZIP_DEFLATED, True),
             "zip stored": archive(["a.txt", "b.txt"], zipfile.ZIP_STORED),
             "pdf": pdf(),
+            "mp4": video(work, "a.mp4"),
+            "mp4 faststart": video(work, "b.mp4", "-movflags", "+faststart"),
+            "mov": video(work, "c.mov"),
         }
         image = bytearray(random.randbytes(512))
         for data in files.values():

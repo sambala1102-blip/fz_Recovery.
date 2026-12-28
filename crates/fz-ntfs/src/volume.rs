@@ -6,6 +6,7 @@ use fz_core::{Error, Result};
 use fz_storage::StorageReader;
 
 use crate::boot::BootSector;
+use crate::lznt1;
 use crate::record::{self, Body, ATTR_DATA};
 use crate::runs::Run;
 
@@ -17,6 +18,8 @@ pub enum Data {
         runs: Vec<Run>,
         size: u64,
         initialized: u64,
+        /// Số cluster của một đơn vị nén LZNT1; 0 nếu không nén.
+        unit: u32,
     },
 }
 
@@ -58,19 +61,22 @@ impl<'a> Volume<'a> {
                 "$MFT tại vị trí này thuộc filesystem khác ($Bitmap không khớp kích thước volume)",
             ));
         }
-        let mapped = mapped_bytes(&mft, boot.cluster_size);
-        let record_count = data_size
-            .min(mapped)
-            .checked_div(u64::from(boot.record_size))
-            .unwrap_or(0);
-        Ok(Self {
+        let mut volume = Self {
             source,
             start,
             boot,
             mft,
-            record_count,
-            mft_truncated: data_size > mapped,
-        })
+            record_count: 0,
+            mft_truncated: false,
+        };
+        volume.extend_mft(data_size);
+        let mapped = mapped_bytes(&volume.mft, volume.boot.cluster_size);
+        volume.record_count = data_size
+            .min(mapped)
+            .checked_div(u64::from(volume.boot.record_size))
+            .unwrap_or(0);
+        volume.mft_truncated = data_size > mapped;
+        Ok(volume)
     }
 
     /// Volume không có $MFT dùng được, chỉ để đọc data run theo hình học cho trước.
@@ -151,6 +157,94 @@ impl<'a> Volume<'a> {
         Ok(())
     }
 
+    /// Nén LZNT1 theo đơn vị: toàn sparse là số 0, cấp phát đủ là dữ liệu thô,
+    /// cấp phát một phần là dữ liệu nén ở đầu đơn vị.
+    fn copy_compressed(
+        &self,
+        runs: &[Run],
+        unit: u32,
+        len: u64,
+        initialized: u64,
+        out: &mut dyn Write,
+    ) -> Result<()> {
+        let cluster = u64::from(self.boot.cluster_size);
+        let unit_bytes = cluster
+            .checked_mul(u64::from(unit))
+            .filter(|b| (1..=65536).contains(b))
+            .ok_or(Error::Invalid("đơn vị nén"))?;
+        let mut pos = 0u64;
+        while pos < len {
+            let first = pos.checked_div(cluster).unwrap_or(0);
+            let last = first.saturating_add(u64::from(unit));
+            let allocated: u64 = runs
+                .iter()
+                .filter(|r| r.lcn.is_some())
+                .map(|r| {
+                    let end = r.vcn.saturating_add(r.clusters).min(last);
+                    end.saturating_sub(r.vcn.max(first))
+                })
+                .sum();
+            let bytes = if allocated == 0 {
+                vec![0u8; unit_bytes as usize]
+            } else {
+                let stored = allocated.saturating_mul(cluster).min(unit_bytes);
+                let mut raw = vec![0u8; stored as usize];
+                self.read_mapped(runs, pos, &mut raw)?;
+                if stored < unit_bytes {
+                    lznt1::decompress(&raw, unit_bytes as usize)?
+                } else {
+                    raw
+                }
+            };
+            let take = unit_bytes.min(len.saturating_sub(pos));
+            let valid = take.min(initialized.saturating_sub(pos));
+            out.write_all(
+                bytes
+                    .get(..valid as usize)
+                    .ok_or(Error::Invalid("đơn vị nén"))?,
+            )?;
+            out.write_all(&vec![0u8; take.saturating_sub(valid) as usize])?;
+            pos = pos.saturating_add(take);
+        }
+        Ok(())
+    }
+
+    /// $MFT quá phân mảnh để mô tả trong record 0: lấy phần còn lại từ extension record
+    /// của nó, vốn nằm trong đoạn $MFT đã map được.
+    fn extend_mft(&mut self, data_size: u64) {
+        let record = u64::from(self.boot.record_size);
+        loop {
+            let mapped = mapped_bytes(&self.mft, self.boot.cluster_size);
+            if mapped >= data_size {
+                break;
+            }
+            let next = mapped
+                .checked_div(u64::from(self.boot.cluster_size))
+                .unwrap_or(0);
+            let count = mapped.checked_div(record).unwrap_or(0);
+            let Some(more) = (1..count).find_map(|n| self.mft_extension(n, next)) else {
+                break;
+            };
+            self.mft.extend(more);
+        }
+    }
+
+    fn mft_extension(&self, number: u64, first: u64) -> Option<Vec<Run>> {
+        let buf = self.read_record(number).ok()??;
+        let rec = record::parse(&buf).ok()?;
+        if rec.base == 0 || rec.base & 0x0000_FFFF_FFFF_FFFF != 0 {
+            return None;
+        }
+        let attr = rec.attributes.iter().find(|a| {
+            a.type_code == ATTR_DATA
+                && !a.named
+                && matches!(a.body, Body::NonResident { first_vcn, .. } if first_vcn == first)
+        })?;
+        attr.runs(self.boot.total_clusters())
+            .ok()
+            .filter(|r| !r.is_empty())
+    }
+
     /// Số byte đầu của stream mà các run phủ được.
     pub fn recoverable_len(&self, data: &Data) -> u64 {
         match data {
@@ -165,6 +259,14 @@ impl<'a> Volume<'a> {
     pub fn copy_data(&self, data: &Data, out: &mut dyn Write) -> Result<()> {
         match data {
             Data::Resident(v) => out.write_all(v)?,
+            Data::Mapped {
+                runs,
+                initialized,
+                unit,
+                ..
+            } if *unit > 0 => {
+                self.copy_compressed(runs, *unit, self.recoverable_len(data), *initialized, out)?;
+            }
             Data::Mapped {
                 runs, initialized, ..
             } => {

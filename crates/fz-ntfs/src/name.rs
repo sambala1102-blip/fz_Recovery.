@@ -34,6 +34,18 @@ pub fn parse(value: &[u8]) -> Result<FileName> {
     })
 }
 
+/// Như `parse` nhưng cho dữ liệu dò được ngoài attribute: đòi thời gian và tên hợp lý.
+pub fn parse_plausible(value: &[u8]) -> Option<FileName> {
+    // FILETIME của 1980-01-01 và 2100-01-01.
+    let range = 119_600_064_000_000_000..157_469_184_000_000_000;
+    let times_ok = [8usize, 16, 24, 32]
+        .iter()
+        .all(|&at| u64_at(value, at).is_ok_and(|t| range.contains(&t)));
+    parse(value).ok().filter(|n| {
+        times_ok && !n.name.is_empty() && n.namespace <= 3 && !n.name.contains(['\0', '/', '\\'])
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

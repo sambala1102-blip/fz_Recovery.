@@ -1,7 +1,7 @@
 //! JPEG: đi theo marker đến EOI. Không có checksum nên chỉ đạt mức `Structured`.
 
 use crate::window::Window;
-use crate::{Found, Validation};
+use crate::{Content, Found, Validation};
 
 /// Vị trí ngay sau marker EOI.
 fn end_of_image(window: &mut Window) -> Option<usize> {
@@ -48,7 +48,7 @@ pub(crate) fn carve(window: &mut Window) -> Option<Found> {
     Some(Found {
         extension: "jpg",
         validation: Validation::Structured,
-        data: window.get(0, end)?.to_vec(),
+        content: Content::Bytes(window.get(0, end)?.to_vec()),
         note: "cấu trúc marker đầy đủ; không có checksum, ảnh vẫn có thể hỏng",
         consumed: end as u64,
     })

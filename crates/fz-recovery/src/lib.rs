@@ -1,10 +1,11 @@
 //! Ghi kết quả ra thư mục đích. Không bao giờ ghi đè file có sẵn.
 
-use std::fs::{self, File};
+use std::fs::{self, File, FileTimes};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use fz_core::{Error, Result, Status};
+use fz_core::{filetime_utc, Error, Result, Status, Times, UNIX_EPOCH_FILETIME};
 use fz_integrity::Sha256;
 use fz_ntfs::catalog::Catalog;
 use fz_ntfs::volume::{Data, Volume};
@@ -135,6 +136,32 @@ pub fn write_new(
     })
 }
 
+fn system_time(filetime: u64) -> Option<SystemTime> {
+    let ticks = filetime.checked_sub(UNIX_EPOCH_FILETIME)?;
+    let since = Duration::new(
+        ticks / 10_000_000,
+        u32::try_from(ticks % 10_000_000).ok()?.checked_mul(100)?,
+    );
+    UNIX_EPOCH.checked_add(since)
+}
+
+/// Gắn lại thời gian gốc cho file vừa ghi. Thời gian tạo chỉ đặt được trên Windows.
+/// Lỗi ở đây không làm hỏng nội dung nên được bỏ qua.
+pub fn restore_times(path: &Path, times: Times) {
+    let Some(modified) = system_time(times.modified) else {
+        return;
+    };
+    let stamp = FileTimes::new().set_modified(modified);
+    #[cfg(windows)]
+    let stamp = match system_time(times.created) {
+        Some(created) => std::os::windows::fs::FileTimesExt::set_created(stamp, created),
+        None => stamp,
+    };
+    if let Ok(file) = File::options().write(true).open(path) {
+        let _ = file.set_times(stamp);
+    }
+}
+
 /// Báo cáo CSV của một lần khôi phục, đặt ở gốc thư mục đích.
 pub struct Report(File);
 
@@ -153,7 +180,7 @@ impl Report {
         fs::create_dir_all(out)?;
         let (_, mut file) = create_unique(out, "fz-report.csv")?;
         // BOM để Excel đọc đúng UTF-8.
-        file.write_all("\u{FEFF}status,original_path,size,sha256,written_to,note\r\n".as_bytes())?;
+        file.write_all("\u{FEFF}status,original_path,size,sha256,written_to,created_utc,modified_utc,deleted_utc,note\r\n".as_bytes())?;
         Ok(Self(file))
     }
 
@@ -163,6 +190,8 @@ impl Report {
         status: Status,
         original: &str,
         written: Option<&Written>,
+        times: Option<Times>,
+        deleted: Option<u64>,
         note: &str,
     ) -> Result<()> {
         let row = [
@@ -171,6 +200,9 @@ impl Report {
             cell(&written.map_or(String::new(), |w| w.size.to_string())),
             cell(written.map_or("", |w| &w.sha256)),
             cell(&written.map_or(String::new(), |w| w.path.display().to_string())),
+            cell(&times.map_or(String::new(), |t| filetime_utc(t.created))),
+            cell(&times.map_or(String::new(), |t| filetime_utc(t.modified))),
+            cell(&deleted.map_or(String::new(), filetime_utc)),
             cell(note),
         ]
         .join(",");
@@ -193,13 +225,16 @@ pub fn write_file(
         return Ok(None);
     };
     let fallback = format!("record-{record}");
-    write_data(
+    let written = write_data(
         volume,
         &data,
         &out.join(bucket),
         target.original_path.unwrap_or(&fallback),
-    )
-    .map(Some)
+    )?;
+    if let Some(times) = catalog.entries.get(&record).and_then(|e| e.times) {
+        restore_times(&written.path, times);
+    }
+    Ok(Some(written))
 }
 
 /// Ghi dữ liệu đã định vị được, chỉ khi mức tin cậy cho phép.

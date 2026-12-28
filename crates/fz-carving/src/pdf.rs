@@ -1,7 +1,7 @@
 //! PDF: tìm %%EOF cuối cùng trước vùng trống. Bằng chứng yếu.
 
 use crate::window::Window;
-use crate::{Found, Validation};
+use crate::{Content, Found, Validation};
 
 const MAX_PDF: usize = 64 << 20;
 const BLOCK: usize = 4096;
@@ -58,7 +58,7 @@ pub(crate) fn carve(window: &mut Window) -> Option<Found> {
         } else {
             Validation::Weak
         },
-        data,
+        content: Content::Bytes(data),
         note: if linked {
             "startxref trỏ đúng; không có checksum"
         } else {

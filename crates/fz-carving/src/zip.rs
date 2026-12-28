@@ -3,7 +3,7 @@
 use fz_integrity::{crc32, inflate::inflate};
 
 use crate::window::{Window, LIMIT};
-use crate::{Found, Validation};
+use crate::{Content, Found, Validation};
 
 const MAX_ENTRIES: usize = 100_000;
 /// Giới hạn dữ liệu giải nén của một entry khi kiểm CRC.
@@ -125,7 +125,7 @@ pub(crate) fn carve(window: &mut Window) -> Option<Found> {
         } else {
             Validation::Structured
         },
-        data: window.get(0, end)?.to_vec(),
+        content: Content::Bytes(window.get(0, end)?.to_vec()),
         note: if verified {
             "CRC mọi entry khớp và central directory đầy đủ"
         } else {

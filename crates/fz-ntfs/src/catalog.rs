@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use fz_core::{Error, Result};
+use fz_core::{u32_at, Error, Result, Times};
 
 use crate::name::{self, record_number, sequence};
 use crate::record::{self, Body, ATTR_DATA, ATTR_FILE_NAME};
@@ -20,6 +20,7 @@ pub struct Entry {
     pub is_directory: bool,
     /// `None` khi record không còn $FILE_NAME.
     pub name: Option<name::FileName>,
+    pub times: Option<Times>,
 }
 
 #[derive(Default)]
@@ -27,6 +28,8 @@ pub struct Catalog {
     pub entries: HashMap<u64, Entry>,
     /// base record -> các extension record.
     extensions: HashMap<u64, Vec<u64>>,
+    /// $FILE_NAME bị đẩy sang extension record.
+    extension_names: HashMap<u64, name::FileName>,
     /// Record có chữ ký FILE nhưng hỏng.
     pub bad_records: u64,
 }
@@ -39,6 +42,11 @@ impl Catalog {
                 catalog.bad_records = catalog.bad_records.saturating_add(1);
             }
         }
+        for (base, name) in &catalog.extension_names {
+            if let Some(entry) = catalog.entries.get_mut(base) {
+                entry.name.get_or_insert_with(|| name.clone());
+            }
+        }
         catalog
     }
 
@@ -47,13 +55,6 @@ impl Catalog {
             return Ok(());
         };
         let rec = record::parse(&buf)?;
-        if rec.base != 0 {
-            self.extensions
-                .entry(record_number(rec.base))
-                .or_default()
-                .push(number);
-            return Ok(());
-        }
         // Ưu tiên tên dài (Win32/POSIX) hơn tên 8.3.
         let name = rec
             .attributes
@@ -64,6 +65,14 @@ impl Catalog {
                 Body::NonResident { .. } => None,
             })
             .min_by_key(|n| n.namespace == name::NAMESPACE_DOS);
+        if rec.base != 0 {
+            let base = record_number(rec.base);
+            self.extensions.entry(base).or_default().push(number);
+            if let Some(name) = name {
+                self.extension_names.entry(base).or_insert(name);
+            }
+            return Ok(());
+        }
         self.entries.insert(
             number,
             Entry {
@@ -72,6 +81,7 @@ impl Catalog {
                 in_use: rec.in_use,
                 is_directory: rec.is_directory,
                 name,
+                times: rec.times(),
             },
         );
         Ok(())
@@ -103,6 +113,46 @@ impl Catalog {
         Some(parts)
     }
 
+    /// $FILE_NAME đã bị gỡ khỏi record nhưng byte còn nằm ở phần dư sau attribute cuối.
+    /// Chỉ nhận khi thư mục cha còn đúng sequence và mọi ứng viên cùng một tên.
+    pub fn residual_name(&self, volume: &Volume, number: u64) -> Option<name::FileName> {
+        let mut found: Option<name::FileName> = None;
+        let extensions = self.extensions.get(&number).into_iter().flatten();
+        for &n in std::iter::once(&number).chain(extensions) {
+            let Some(buf) = volume.read_record(n).ok().flatten() else {
+                continue;
+            };
+            let Ok(rec) = record::parse(&buf) else {
+                continue;
+            };
+            if n != number && record_number(rec.base) != number {
+                continue;
+            }
+            let used = u32_at(&buf, 0x18).unwrap_or(0) as usize;
+            let mut at = used.saturating_sub(8).next_multiple_of(8);
+            while let Some(rest) = buf.get(at..).filter(|r| r.len() >= 0x42) {
+                at = at.saturating_add(8);
+                let Some(candidate) = name::parse_plausible(rest) else {
+                    continue;
+                };
+                let in_root = record_number(candidate.parent) == ROOT;
+                if candidate.namespace == name::NAMESPACE_DOS
+                    || !(in_root || self.parent(candidate.parent).is_some())
+                {
+                    continue;
+                }
+                if found
+                    .as_ref()
+                    .is_some_and(|f| (f.parent, &f.name) != (candidate.parent, &candidate.name))
+                {
+                    return None;
+                }
+                found = Some(candidate);
+            }
+        }
+        found
+    }
+
     /// Stream $DATA không tên.
     pub fn data(&self, volume: &Volume, number: u64) -> Result<Option<Data>> {
         self.stream(volume, number, ATTR_DATA, false)
@@ -121,6 +171,7 @@ impl Catalog {
         let wanted = self.entries.get(&number).map(|e| (e.sequence, e.in_use));
         let mut runs = Vec::new();
         let mut sizes = None;
+        let mut unit = 0;
         for n in records {
             let Some(buf) = volume.read_record(n)? else {
                 continue;
@@ -140,10 +191,7 @@ impl Catalog {
                 if a.type_code != type_code || a.named != named {
                     continue;
                 }
-                // 0x00FF: nén, 0x4000: mã hoá EFS.
-                if a.flags & 0x40FF != 0 {
-                    return Err(Error::Invalid("file nén hoặc EFS chưa hỗ trợ"));
-                }
+                let compression = a.compression(volume.boot.cluster_size)?;
                 match a.body {
                     Body::Resident(v) => return Ok(Some(Data::Resident(v.to_vec()))),
                     Body::NonResident {
@@ -154,6 +202,7 @@ impl Catalog {
                     } => {
                         if first_vcn == 0 {
                             sizes = Some((data_size, initialized_size));
+                            unit = compression;
                         }
                         runs.extend(a.runs(volume.boot.total_clusters())?);
                     }
@@ -165,6 +214,7 @@ impl Catalog {
             runs,
             size,
             initialized,
+            unit,
         }))
     }
 }

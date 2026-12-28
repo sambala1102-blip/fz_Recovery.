@@ -1,6 +1,6 @@
 //! File đã xóa: từ MFT record còn sót và từ tên còn lại trong index thư mục.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use fz_core::Status;
 use fz_ntfs::catalog::{Bitmap, Catalog, Entry};
@@ -152,6 +152,48 @@ pub fn live_files(volume: &Volume, catalog: &Catalog, bitmap: &Bitmap) -> Vec<De
     files
 }
 
+/// Record mà `reference` trỏ tới vẫn là đúng file đó (đang dùng hoặc vừa bị xoá).
+fn same_file(catalog: &Catalog, reference: u64) -> bool {
+    let wanted = sequence(reference);
+    catalog
+        .entries
+        .get(&record_number(reference))
+        .is_some_and(|e| {
+            e.sequence == wanted || (!e.in_use && e.sequence == wanted.wrapping_add(1))
+        })
+}
+
+/// Tên cho record đã xoá mà không còn $FILE_NAME. `None`: nhiều tên khác nhau, không đoán.
+fn names_for_nameless(
+    catalog: &Catalog,
+    indexed: &[(u64, IndexEntry)],
+) -> HashMap<u64, Option<(u64, String)>> {
+    let mut names = HashMap::new();
+    for (_, found) in indexed {
+        let number = record_number(found.reference);
+        let nameless = catalog
+            .entries
+            .get(&number)
+            .is_some_and(|e| !e.in_use && e.name.is_none());
+        if !nameless
+            || found.file_name.namespace == fz_ntfs::name::NAMESPACE_DOS
+            || !same_file(catalog, found.reference)
+        {
+            continue;
+        }
+        let value = (found.file_name.parent, found.file_name.name.clone());
+        names
+            .entry(number)
+            .and_modify(|old: &mut Option<(u64, String)>| {
+                if old.as_ref() != Some(&value) {
+                    *old = None;
+                }
+            })
+            .or_insert_with(|| Some(value.clone()));
+    }
+    names
+}
+
 pub fn scan(volume: &Volume, catalog: &Catalog, bitmap: &Bitmap) -> Vec<DeletedFile> {
     let mut numbers: Vec<u64> = catalog.entries.keys().copied().collect();
     numbers.sort_unstable();
@@ -163,47 +205,61 @@ pub fn scan(volume: &Volume, catalog: &Catalog, bitmap: &Bitmap) -> Vec<DeletedF
         if let Some(n) = &entry.name {
             known.insert((record_number(n.parent), n.name.clone()));
         }
+    }
+    // Entry index của mọi thư mục, đọc một lần.
+    let indexed: Vec<(u64, IndexEntry)> = entries()
+        .filter(|e| e.is_directory)
+        .flat_map(|dir| {
+            index_entries(volume, catalog, dir.number)
+                .into_iter()
+                .map(move |found| (dir.number, found))
+        })
+        .collect();
+    let lost_names = names_for_nameless(catalog, &indexed);
+
+    for entry in entries() {
         if entry.in_use || entry.is_directory || entry.number < FIRST_USER_RECORD {
             continue;
         }
-        let (path, path_complete) = match &entry.name {
-            Some(n) => path_of(catalog, n.parent, &n.name),
-            None => (format!("{ORPHAN}\\record-{}", entry.number), false),
-        };
         let a = assess(volume, catalog, bitmap, entry);
+        let from_index = lost_names.get(&entry.number).and_then(Option::as_ref);
+        let residual = match (&entry.name, from_index) {
+            (None, None) => catalog.residual_name(volume, entry.number),
+            _ => None,
+        };
+        let (path, path_complete) = match (&entry.name, from_index, &residual) {
+            (Some(n), ..) | (None, None, Some(n)) => path_of(catalog, n.parent, &n.name),
+            (None, Some((parent, name)), _) => path_of(catalog, *parent, name),
+            (None, None, None) => (format!("{ORPHAN}\\record-{}", entry.number), false),
+        };
         files.push(DeletedFile {
             status: a.status,
             path,
             path_complete,
             size: a.size,
             content_record: Some(entry.number),
-            note: a.note,
+            note: match (&entry.name, from_index, &residual) {
+                (None, Some(_), _) => "tên lấy từ index thư mục; record không còn $FILE_NAME",
+                (None, None, Some(_)) => "tên lấy từ phần dư của MFT record",
+                _ => a.note,
+            },
         });
     }
 
     let mut ghosts = BTreeSet::new();
-    for dir in entries().filter(|e| e.is_directory) {
-        for found in index_entries(volume, catalog, dir.number) {
-            let name = &found.file_name;
-            // Tên 8.3 chỉ là bí danh của tên dài.
-            if name.namespace == fz_ntfs::name::NAMESPACE_DOS
-                || record_number(found.reference) < FIRST_USER_RECORD
-                || known.contains(&(dir.number, name.name.clone()))
-            {
-                continue;
-            }
-            // Record vẫn là của file này (đổi tên, di chuyển) thì không tính là mất.
-            let wanted = sequence(found.reference);
-            let still_there = catalog
-                .entries
-                .get(&record_number(found.reference))
-                .is_some_and(|e| {
-                    e.sequence == wanted || (!e.in_use && e.sequence == wanted.wrapping_add(1))
-                });
-            if !still_there {
-                let (path, complete) = path_of(catalog, name.parent, &name.name);
-                ghosts.insert((path, complete, found.size, found.reference));
-            }
+    for (dir, found) in &indexed {
+        let name = &found.file_name;
+        // Tên 8.3 chỉ là bí danh của tên dài.
+        if name.namespace == fz_ntfs::name::NAMESPACE_DOS
+            || record_number(found.reference) < FIRST_USER_RECORD
+            || known.contains(&(*dir, name.name.clone()))
+        {
+            continue;
+        }
+        // Record vẫn là của file này (đổi tên, di chuyển) thì không tính là mất.
+        if !same_file(catalog, found.reference) {
+            let (path, complete) = path_of(catalog, name.parent, &name.name);
+            ghosts.insert((path, complete, found.size, found.reference));
         }
     }
     let mut last = None;
@@ -222,4 +278,56 @@ pub fn scan(volume: &Volume, catalog: &Catalog, bitmap: &Bitmap) -> Vec<DeletedF
         });
     }
     files
+}
+
+#[cfg(test)]
+#[allow(clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+    use fz_ntfs::name::FileName;
+
+    fn entry(reference: u64, name: &str) -> (u64, IndexEntry) {
+        let file_name = FileName {
+            parent: 5 | (5 << 48),
+            name: name.to_string(),
+            namespace: 1,
+        };
+        (
+            5,
+            IndexEntry {
+                reference,
+                file_name,
+                size: 0,
+                slack: true,
+            },
+        )
+    }
+
+    #[test]
+    fn names_only_when_sequence_matches_and_unambiguous() {
+        let mut catalog = Catalog::default();
+        for number in [40, 41, 42] {
+            catalog.entries.insert(
+                number,
+                Entry {
+                    number,
+                    sequence: 2,
+                    in_use: false,
+                    is_directory: false,
+                    name: None,
+                    times: None,
+                },
+            );
+        }
+        let indexed = [
+            entry(40 | (1 << 48), "đúng.txt"),
+            entry(41 | (7 << 48), "đời trước.txt"),
+            entry(42 | (1 << 48), "a"),
+            entry(42 | (1 << 48), "b"),
+        ];
+        let names = names_for_nameless(&catalog, &indexed);
+        assert_eq!(names[&40].as_ref().unwrap().1, "đúng.txt");
+        assert!(!names.contains_key(&41));
+        assert_eq!(names[&42], None);
+    }
 }

@@ -32,6 +32,47 @@ pub enum Status {
     Corrupted,
 }
 
+/// Thời gian NTFS (FILETIME: 100 ns từ 1601-01-01 UTC).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Times {
+    pub created: u64,
+    pub modified: u64,
+}
+
+/// Số FILETIME của 1970-01-01.
+pub const UNIX_EPOCH_FILETIME: u64 = 116_444_736_000_000_000;
+
+/// "YYYY-MM-DDTHH:MM:SSZ"; chuỗi rỗng nếu giá trị vô lý.
+pub fn filetime_utc(value: u64) -> String {
+    let Some(secs) = value
+        .checked_sub(UNIX_EPOCH_FILETIME)
+        .map(|v| v / 10_000_000)
+        .filter(|s| *s < 253_402_300_800)
+    else {
+        return String::new();
+    };
+    let (days, rest) = (secs / 86_400, secs % 86_400);
+    // Thuật toán ngày dân dụng (Howard Hinnant), mốc 0000-03-01.
+    #[allow(clippy::arithmetic_side_effects)]
+    let (year, month, day) = {
+        let z = days + 719_468;
+        let era = z / 146_097;
+        let doe = z - era * 146_097;
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let day = doy - (153 * mp + 2) / 5 + 1;
+        let month = if mp < 10 { mp + 3 } else { mp - 9 };
+        (yoe + era * 400 + u64::from(month <= 2), month, day)
+    };
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        rest / 3600,
+        rest / 60 % 60,
+        rest % 60
+    )
+}
+
 pub type Result<T> = std::result::Result<T, Error>;
 
 impl fmt::Display for Error {
@@ -91,6 +132,16 @@ mod tests {
     #[test]
     fn reads_little_endian() {
         assert_eq!(u32_at(&[1, 0, 0, 0], 0).unwrap(), 1);
+    }
+
+    #[test]
+    fn formats_filetime() {
+        assert_eq!(filetime_utc(UNIX_EPOCH_FILETIME), "1970-01-01T00:00:00Z");
+        // 2024-02-29 12:34:56 UTC.
+        let t = UNIX_EPOCH_FILETIME + 1_709_210_096 * 10_000_000;
+        assert_eq!(filetime_utc(t), "2024-02-29T12:34:56Z");
+        assert_eq!(filetime_utc(0), "");
+        assert_eq!(filetime_utc(u64::MAX), "");
     }
 
     #[test]

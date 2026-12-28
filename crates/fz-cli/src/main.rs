@@ -2,7 +2,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use fz_carving::Options;
-use fz_core::{Error, Result, Status};
+use fz_core::{Error, Result, Status, Times};
 use fz_metadata_recovery::DeletedFile;
 use fz_ntfs::boot::BootSector;
 use fz_ntfs::catalog::{Bitmap, Catalog};
@@ -157,7 +157,7 @@ fn remnants(path: &str, output: Option<&Path>) -> Result<()> {
                 f.path,
                 f.note
             );
-            record(&mut csv, f.status, &f.path, f.note, || {
+            record(&mut csv, f.status, &f.path, f.note, (f.times, None), || {
                 let (Some(out), Some(volume), Some(data)) = (output, &volume, &f.data) else {
                     return Ok(None);
                 };
@@ -194,15 +194,23 @@ fn carve(path: &str, at: Location, free_only: bool, output: Option<&Path>) -> Re
         println!(
             "{:?}\t{}\t{}\t{}",
             found.validation,
-            found.data.len(),
+            found.content.len(),
             name,
             found.note
         );
-        record(&mut report, Status::ContentOnly, &name, found.note, || {
-            let Some(out) = output else { return Ok(None) };
-            let dir = out.join(format!("{:?}", found.validation).to_lowercase());
-            fz_recovery::write_new(&dir, &name, |w| Ok(w.write_all(&found.data)?)).map(Some)
-        });
+        record(
+            &mut report,
+            Status::ContentOnly,
+            &name,
+            found.note,
+            (None, None),
+            || {
+                let Some(out) = output else { return Ok(None) };
+                let dir = out.join(format!("{:?}", found.validation).to_lowercase());
+                fz_recovery::write_new(&dir, &name, |w| found.content.write_to(&source, w))
+                    .map(Some)
+            },
+        );
     });
     println!("tổng: {count} ứng viên");
     Ok(())
@@ -255,6 +263,15 @@ fn partitions(path: &str) -> Result<()> {
     Ok(())
 }
 
+/// (thời gian tạo/sửa, thời gian xoá) đưa vào báo cáo.
+type Stamp = (Option<Times>, Option<u64>);
+
+fn times_of(catalog: &Catalog, record: Option<u64>) -> Option<Times> {
+    record
+        .and_then(|r| catalog.entries.get(&r))
+        .and_then(|e| e.times)
+}
+
 fn report_in(output: Option<&Path>) -> Result<Option<Report>> {
     output.map(Report::create).transpose()
 }
@@ -265,6 +282,7 @@ fn record(
     status: Status,
     path: &str,
     note: &str,
+    stamp: Stamp,
     write: impl FnOnce() -> Result<Option<Written>>,
 ) {
     let Some(report) = report else { return };
@@ -275,7 +293,7 @@ fn record(
             (None, format!("{note}; lỗi ghi: {e}"))
         }
     };
-    if let Err(e) = report.add(status, path, written.as_ref(), &note) {
+    if let Err(e) = report.add(status, path, written.as_ref(), stamp.0, stamp.1, &note) {
         eprintln!("fz: không ghi được báo cáo: {e}");
     }
 }
@@ -303,6 +321,10 @@ fn recycle(path: &str, at: Location, output: Option<&Path>) -> Result<()> {
                 item.status,
                 original.unwrap_or("?"),
                 item.note,
+                (
+                    times_of(catalog, item.content_record),
+                    item.info.as_ref().map(|i| i.deleted),
+                ),
                 || {
                     let out = output.unwrap_or(Path::new(""));
                     fz_recovery::write_file(volume, catalog, &target, out)
@@ -333,10 +355,17 @@ fn files(path: &str, at: Location, list: Lister, output: Option<&Path>) -> Resul
                 content_record: item.content_record,
                 original_path: Some(&item.path),
             };
-            record(&mut report, item.status, &item.path, item.note, || {
-                let out = output.unwrap_or(Path::new(""));
-                fz_recovery::write_file(volume, catalog, &target, out)
-            });
+            record(
+                &mut report,
+                item.status,
+                &item.path,
+                item.note,
+                (times_of(catalog, item.content_record), None),
+                || {
+                    let out = output.unwrap_or(Path::new(""));
+                    fz_recovery::write_file(volume, catalog, &target, out)
+                },
+            );
         }
         println!("tổng: {} mục", items.len());
         Ok(())

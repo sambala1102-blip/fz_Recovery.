@@ -3,7 +3,7 @@
 use fz_integrity::crc32;
 
 use crate::window::Window;
-use crate::{Found, Options, Validation};
+use crate::{Content, Found, Options, Validation};
 
 const HEADER: usize = 8;
 const MAX_CHUNK: usize = 64 << 20;
@@ -103,7 +103,7 @@ pub(crate) fn carve(window: &mut Window, options: &Options) -> Option<Found> {
         Ok(end) => Some(Found {
             extension: "png",
             validation: Validation::Verified,
-            data,
+            content: Content::Bytes(data),
             note: "CRC mọi chunk khớp",
             consumed: end as u64,
         }),
@@ -120,7 +120,7 @@ pub(crate) fn carve(window: &mut Window, options: &Options) -> Option<Found> {
             Some(Found {
                 extension: "png",
                 validation: Validation::Verified,
-                data,
+                content: Content::Bytes(data),
                 note: "ghép 2 mảnh, CRC mọi chunk khớp",
                 consumed: 0,
             })
