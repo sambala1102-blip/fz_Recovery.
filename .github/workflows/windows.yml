@@ -1,0 +1,32 @@
+name: Build Windows
+
+on:
+  push:
+    branches: [fz-recovery]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    env:
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: rustup show
+      - name: Build fz.exe
+        run: cargo build --release --locked -p fz-cli
+      - name: Đóng gói
+        run: |
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item target/release/fz.exe, README.md dist/
+          (Get-FileHash dist/fz.exe -Algorithm SHA256).Hash | Out-File dist/fz.exe.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fz-windows-x64
+          path: dist/
+      - name: Unit test trên Windows
+        run: cargo test --workspace --locked
