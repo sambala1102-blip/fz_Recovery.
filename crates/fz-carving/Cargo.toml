@@ -1,0 +1,13 @@
+[package]
+name = "fz-carving"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+fz-core = { path = "../fz-core" }
+fz-storage = { path = "../fz-storage" }
+fz-integrity = { path = "../fz-integrity" }
+
+[lints]
+workspace = true

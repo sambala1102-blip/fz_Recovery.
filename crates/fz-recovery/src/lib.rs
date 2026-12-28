@@ -5,6 +5,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use fz_core::{Error, Result, Status};
+use fz_integrity::Sha256;
 use fz_ntfs::catalog::Catalog;
 use fz_ntfs::volume::{Data, Volume};
 
@@ -79,13 +80,112 @@ pub struct Target<'a> {
     pub original_path: Option<&'a str>,
 }
 
+/// Một file đã ghi ra, kèm SHA-256 của đúng những byte đã ghi.
+#[derive(Debug)]
+pub struct Written {
+    pub path: PathBuf,
+    pub size: u64,
+    pub sha256: String,
+}
+
+struct Hashing<W> {
+    inner: W,
+    hash: Sha256,
+    size: u64,
+}
+
+impl<W: Write> Write for Hashing<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.hash.update(buf.get(..n).unwrap_or(buf));
+        self.size = self.size.saturating_add(n as u64);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// Tạo file mới dưới `root` (không ghi đè) và để `fill` ghi nội dung.
+pub fn write_new(
+    root: &Path,
+    path: &str,
+    fill: impl FnOnce(&mut dyn Write) -> Result<()>,
+) -> Result<Written> {
+    let mut parts = safe_components(path);
+    let Some(name) = parts.pop() else {
+        return Err(Error::Invalid("đường dẫn rỗng"));
+    };
+    let mut dir = root.to_path_buf();
+    dir.extend(parts);
+    fs::create_dir_all(&dir)?;
+    let (path, file) = create_unique(&dir, &name)?;
+    let mut out = Hashing {
+        inner: file,
+        hash: Sha256::new(),
+        size: 0,
+    };
+    fill(&mut out)?;
+    out.flush()?;
+    Ok(Written {
+        path,
+        size: out.size,
+        sha256: out.hash.finish_hex(),
+    })
+}
+
+/// Báo cáo CSV của một lần khôi phục, đặt ở gốc thư mục đích.
+pub struct Report(File);
+
+/// Ô CSV. Tên file là dữ liệu không tin cậy: chặn bảng tính hiểu thành công thức.
+fn cell(text: &str) -> String {
+    let guard = if text.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+        "'"
+    } else {
+        ""
+    };
+    format!("\"{guard}{}\"", text.replace('"', "\"\""))
+}
+
+impl Report {
+    pub fn create(out: &Path) -> Result<Self> {
+        fs::create_dir_all(out)?;
+        let (_, mut file) = create_unique(out, "fz-report.csv")?;
+        // BOM để Excel đọc đúng UTF-8.
+        file.write_all("\u{FEFF}status,original_path,size,sha256,written_to,note\r\n".as_bytes())?;
+        Ok(Self(file))
+    }
+
+    /// Ghi một dòng, kể cả cho mục không khôi phục được.
+    pub fn add(
+        &mut self,
+        status: Status,
+        original: &str,
+        written: Option<&Written>,
+        note: &str,
+    ) -> Result<()> {
+        let row = [
+            cell(&format!("{status:?}")),
+            cell(original),
+            cell(&written.map_or(String::new(), |w| w.size.to_string())),
+            cell(written.map_or("", |w| &w.sha256)),
+            cell(&written.map_or(String::new(), |w| w.path.display().to_string())),
+            cell(note),
+        ]
+        .join(",");
+        self.0.write_all(format!("{row}\r\n").as_bytes())?;
+        Ok(())
+    }
+}
+
 /// Trả về `None` nếu mục này không có nội dung để ghi.
 pub fn write_file(
     volume: &Volume,
     catalog: &Catalog,
     target: &Target,
     out: &Path,
-) -> Result<Option<PathBuf>> {
+) -> Result<Option<Written>> {
     let (Some(bucket), Some(record)) = (bucket(target.status), target.content_record) else {
         return Ok(None);
     };
@@ -109,25 +209,15 @@ pub fn write_mapped(
     status: Status,
     path: &str,
     out: &Path,
-) -> Result<Option<PathBuf>> {
+) -> Result<Option<Written>> {
     let Some(bucket) = bucket(status) else {
         return Ok(None);
     };
     write_data(volume, data, &out.join(bucket), path).map(Some)
 }
 
-fn write_data(volume: &Volume, data: &Data, root: &Path, path: &str) -> Result<PathBuf> {
-    let mut parts = safe_components(path);
-    let Some(name) = parts.pop() else {
-        return Err(Error::Invalid("đường dẫn rỗng"));
-    };
-    let mut dir = root.to_path_buf();
-    dir.extend(parts);
-    fs::create_dir_all(&dir)?;
-    let (path, mut file) = create_unique(&dir, &name)?;
-    volume.copy_data(data, &mut file)?;
-    file.flush()?;
-    Ok(path)
+fn write_data(volume: &Volume, data: &Data, root: &Path, path: &str) -> Result<Written> {
+    write_new(root, path, |file| volume.copy_data(data, file))
 }
 
 #[cfg(test)]

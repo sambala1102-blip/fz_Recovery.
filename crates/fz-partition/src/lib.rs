@@ -1,6 +1,7 @@
 //! Đọc bảng phân vùng MBR và GPT (cả bản backup). Chỉ đọc.
 
 use fz_core::{bytes, u32_at, u64_at, u8_at, Error, Result};
+use fz_integrity::crc32;
 use fz_storage::StorageReader;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -14,19 +15,6 @@ pub struct Partition {
 
 const MAX_GPT_ENTRIES: u32 = 1024;
 const MAX_EBR_CHAIN: usize = 128;
-
-/// CRC-32 (IEEE) theo đặc tả GPT.
-pub fn crc32(data: &[u8]) -> u32 {
-    let mut crc = u32::MAX;
-    for byte in data {
-        crc ^= u32::from(*byte);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
-    }
-    !crc
-}
 
 fn sector(source: &dyn StorageReader, offset: u64, len: usize) -> Result<Vec<u8>> {
     let mut buf = vec![0u8; len];
@@ -189,14 +177,4 @@ pub fn read_table(source: &dyn StorageReader) -> Vec<Partition> {
         }
     }
     mbr(source, 512)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn crc32_known_value() {
-        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
-    }
 }

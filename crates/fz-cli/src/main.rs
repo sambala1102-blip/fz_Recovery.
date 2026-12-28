@@ -1,17 +1,19 @@
 use std::path::Path;
 use std::process::ExitCode;
 
-use fz_core::{Error, Result};
+use fz_carving::Options;
+use fz_core::{Error, Result, Status};
 use fz_metadata_recovery::DeletedFile;
 use fz_ntfs::boot::BootSector;
 use fz_ntfs::catalog::{Bitmap, Catalog};
 use fz_ntfs::record::{self, Body, ATTR_DATA};
 use fz_ntfs::volume::Volume;
-use fz_recovery::Target;
+use fz_recovery::{Report, Target, Written};
 use fz_storage::{ImageReader, StorageReader};
 
 const USAGE: &str = "cách dùng:
   fz info <image> [--offset N]
+  fz carve <image> [--output <thư mục>] [--free-only] [--offset N]
   fz scan-partitions <image>
   fz scan-remnants <image>
   fz recover-remnants <image> --output <thư mục>
@@ -36,9 +38,12 @@ fn main() -> ExitCode {
     };
     let at = Location { offset, boot_at };
     let output = take_option(&mut args, "--output");
+    let free_only = args.iter().any(|a| a == "--free-only");
+    args.retain(|a| a != "--free-only");
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match (words.as_slice(), &output) {
         (&["info", path], None) => info(path, offset),
+        (&["carve", path], out) => carve(path, at, free_only, out.as_deref().map(Path::new)),
         (&["scan-partitions", path], None) => partitions(path),
         (&["scan-remnants", path], None) => remnants(path, None),
         (&["recover-remnants", path], Some(out)) => remnants(path, Some(Path::new(out))),
@@ -128,6 +133,7 @@ fn remnants(path: &str, output: Option<&Path>) -> Result<()> {
     for start in &report.current_volumes {
         println!("volume đang mở được tại offset {start}: dùng scan-volume / scan-deleted");
     }
+    let mut csv = report_in(output)?;
     for (i, fs) in report.filesystems.iter().enumerate() {
         match &fs.geometry {
             Some(g) => println!(
@@ -151,19 +157,70 @@ fn remnants(path: &str, output: Option<&Path>) -> Result<()> {
                 f.path,
                 f.note
             );
-            let (Some(out), Some(volume), Some(data)) = (output, &volume, &f.data) else {
-                continue;
-            };
-            // Mỗi filesystem một thư mục riêng, không trộn.
-            let out = out.join(format!("fs{i}"));
-            if let Err(e) = fz_recovery::write_mapped(volume, data, f.status, &f.path, &out) {
-                eprintln!("fz: không ghi được: {e}");
-            }
+            record(&mut csv, f.status, &f.path, f.note, || {
+                let (Some(out), Some(volume), Some(data)) = (output, &volume, &f.data) else {
+                    return Ok(None);
+                };
+                // Mỗi filesystem một thư mục riêng, không trộn.
+                let out = out.join(format!("fs{i}"));
+                fz_recovery::write_mapped(volume, data, f.status, &f.path, &out)
+            });
         }
     }
     let total: usize = report.filesystems.iter().map(|f| f.files.len()).sum();
     println!("tổng: {total} file còn sót");
     Ok(())
+}
+
+fn carve(path: &str, at: Location, free_only: bool, output: Option<&Path>) -> Result<()> {
+    let source = ImageReader::open(path)?;
+    let mut options = Options {
+        cluster: 4096,
+        origin: at.offset,
+        skip: Vec::new(),
+    };
+    if free_only {
+        open(path, at)?.with(|volume, _, bitmap| {
+            options.cluster = u64::from(volume.boot.cluster_size);
+            options.skip = allocated_ranges(volume, bitmap, at.offset);
+            Ok(())
+        })?;
+    }
+    let mut report = report_in(output)?;
+    let mut count = 0u64;
+    fz_carving::carve(&source, &options, &mut |found| {
+        count = count.saturating_add(1);
+        let name = format!("{:012}.{}", found.offset, found.extension);
+        println!(
+            "{:?}\t{}\t{}\t{}",
+            found.validation,
+            found.data.len(),
+            name,
+            found.note
+        );
+        record(&mut report, Status::ContentOnly, &name, found.note, || {
+            let Some(out) = output else { return Ok(None) };
+            let dir = out.join(format!("{:?}", found.validation).to_lowercase());
+            fz_recovery::write_new(&dir, &name, |w| Ok(w.write_all(&found.data)?)).map(Some)
+        });
+    });
+    println!("tổng: {count} ứng viên");
+    Ok(())
+}
+
+/// Các khoảng byte đang được volume cấp phát, đã gộp.
+fn allocated_ranges(volume: &Volume, bitmap: &Bitmap, start: u64) -> Vec<(u64, u64)> {
+    let cluster = u64::from(volume.boot.cluster_size);
+    let mut ranges: Vec<(u64, u64)> = Vec::new();
+    for c in (0..volume.boot.total_clusters()).filter(|&c| bitmap.is_set(c)) {
+        let from = c.saturating_mul(cluster).saturating_add(start);
+        let to = from.saturating_add(cluster);
+        match ranges.last_mut() {
+            Some(last) if last.1 == from => last.1 = to,
+            _ => ranges.push((from, to)),
+        }
+    }
+    ranges
 }
 
 fn partitions(path: &str) -> Result<()> {
@@ -198,17 +255,35 @@ fn partitions(path: &str) -> Result<()> {
     Ok(())
 }
 
-fn save(volume: &Volume, catalog: &Catalog, target: &Target, output: Option<&Path>) {
-    let Some(out) = output else { return };
-    // Một file lỗi không làm dừng cả đợt khôi phục.
-    if let Err(e) = fz_recovery::write_file(volume, catalog, target, out) {
-        eprintln!("fz: không ghi được: {e}");
+fn report_in(output: Option<&Path>) -> Result<Option<Report>> {
+    output.map(Report::create).transpose()
+}
+
+/// In lỗi ghi nhưng không dừng cả đợt; mọi mục đều được đưa vào báo cáo.
+fn record(
+    report: &mut Option<Report>,
+    status: Status,
+    path: &str,
+    note: &str,
+    write: impl FnOnce() -> Result<Option<Written>>,
+) {
+    let Some(report) = report else { return };
+    let (written, note) = match write() {
+        Ok(w) => (w, note.to_string()),
+        Err(e) => {
+            eprintln!("fz: không ghi được {path}: {e}");
+            (None, format!("{note}; lỗi ghi: {e}"))
+        }
+    };
+    if let Err(e) = report.add(status, path, written.as_ref(), &note) {
+        eprintln!("fz: không ghi được báo cáo: {e}");
     }
 }
 
 fn recycle(path: &str, at: Location, output: Option<&Path>) -> Result<()> {
     open(path, at)?.with(|volume, catalog, bitmap| {
         let items = fz_recycle_bin::scan(volume, catalog, bitmap);
+        let mut report = report_in(output)?;
         for item in &items {
             println!(
                 "{:?}\t{}\t{}\t{}",
@@ -217,12 +292,22 @@ fn recycle(path: &str, at: Location, output: Option<&Path>) -> Result<()> {
                 item.original_path.as_deref().unwrap_or("?"),
                 item.note
             );
+            let original = item.original_path.as_deref();
             let target = Target {
                 status: item.status,
                 content_record: item.content_record,
-                original_path: item.original_path.as_deref(),
+                original_path: original,
             };
-            save(volume, catalog, &target, output);
+            record(
+                &mut report,
+                item.status,
+                original.unwrap_or("?"),
+                item.note,
+                || {
+                    let out = output.unwrap_or(Path::new(""));
+                    fz_recovery::write_file(volume, catalog, &target, out)
+                },
+            );
         }
         println!("tổng: {} mục", items.len());
         Ok(())
@@ -234,6 +319,7 @@ type Lister = fn(&Volume, &Catalog, &Bitmap) -> Vec<DeletedFile>;
 fn files(path: &str, at: Location, list: Lister, output: Option<&Path>) -> Result<()> {
     open(path, at)?.with(|volume, catalog, bitmap| {
         let items = list(volume, catalog, bitmap);
+        let mut report = report_in(output)?;
         for item in &items {
             println!(
                 "{:?}\t{}\t{}\t{}",
@@ -247,7 +333,10 @@ fn files(path: &str, at: Location, list: Lister, output: Option<&Path>) -> Resul
                 content_record: item.content_record,
                 original_path: Some(&item.path),
             };
-            save(volume, catalog, &target, output);
+            record(&mut report, item.status, &item.path, item.note, || {
+                let out = output.unwrap_or(Path::new(""));
+                fz_recovery::write_file(volume, catalog, &target, out)
+            });
         }
         println!("tổng: {} mục", items.len());
         Ok(())
