@@ -3,7 +3,7 @@ name: Chẩn đoán quick format
 on:
   push:
     branches: [fz-recovery]
-    paths: ["tests/windows_format_diag.*", ".github/workflows/diag.yml", "crates/**"]
+    paths: ["tests/windows_format_lab.*", ".github/workflows/diag.yml", "crates/**"]
 
 concurrency:
   group: diag
@@ -30,4 +30,4 @@ jobs:
         run: cargo build --release --locked -p fz-cli
       - name: Chẩn đoán
         working-directory: ${{ runner.temp }}/src
-        run: ./tests/windows_format_diag.ps1
+        run: ./tests/windows_format_lab.ps1
