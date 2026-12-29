@@ -1,6 +1,6 @@
 //! Đọc các cấu trúc mà IOCTL trả về, từ mảng byte, có kiểm tra biên.
 
-use fz_core::{u32_at, u64_at, u8_at};
+use fz_core::{u16_at, u32_at, u64_at, u8_at};
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Descriptor {
@@ -47,6 +47,41 @@ pub fn alignment(buf: &[u8]) -> Option<(u32, u32)> {
 /// `DISK_GEOMETRY_EX`: (byte mỗi sector, dung lượng).
 pub fn geometry(buf: &[u8]) -> Option<(u32, u64)> {
     Some((u32_at(buf, 20).ok()?, u64_at(buf, 24).ok()?))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// `STORAGE_DEVICE_ID_DESCRIPTOR`: các mã gắn với chính thiết bị (không phải cổng).
+pub fn device_id(buf: &[u8]) -> Option<String> {
+    let count = u32_at(buf, 8).ok()?.min(16);
+    let mut at = 12usize;
+    let mut ids = String::new();
+    for _ in 0..count {
+        let size = usize::from(u16_at(buf, at.checked_add(8)?).ok()?);
+        let next = usize::from(u16_at(buf, at.checked_add(10)?).ok()?);
+        let association = u32_at(buf, at.checked_add(12)?).ok()?;
+        let data = buf.get(at.checked_add(16)?..)?.get(..size)?;
+        if association == 0 && data.iter().any(|&b| b != 0 && b != b' ') {
+            ids.push_str(&hex(data));
+        }
+        if next == 0 {
+            break;
+        }
+        at = at.checked_add(next)?;
+    }
+    (!ids.is_empty()).then_some(ids)
+}
+
+/// `DRIVE_LAYOUT_INFORMATION_EX`: chữ ký MBR hoặc GUID đĩa GPT.
+pub fn disk_id(buf: &[u8]) -> Option<String> {
+    let bytes = match u32_at(buf, 0).ok()? {
+        0 => buf.get(8..12)?,
+        1 => buf.get(8..24)?,
+        _ => return None,
+    };
+    bytes.iter().any(|&b| b != 0).then(|| hex(bytes))
 }
 
 /// `GET_LENGTH_INFORMATION`.
@@ -97,6 +132,23 @@ mod tests {
         assert_eq!(d.serial, "SN123");
         assert_eq!((d.bus, d.removable), (7, true));
         assert!(descriptor(&b[..20]).is_none());
+    }
+
+    #[test]
+    fn identifiers_from_device_and_partition_table() {
+        let mut b = vec![0u8; 64];
+        b[8] = 1;
+        b[20..22].copy_from_slice(&4u16.to_le_bytes());
+        b[28..32].copy_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+        assert_eq!(device_id(&b).as_deref(), Some("deadbeef"));
+        b[24] = 1; // gắn với cổng, không phải thiết bị
+        assert_eq!(device_id(&b), None);
+        let mut layout = vec![0u8; 48];
+        assert_eq!(disk_id(&layout), None);
+        layout[8..12].copy_from_slice(&[1, 2, 3, 4]);
+        assert_eq!(disk_id(&layout).as_deref(), Some("01020304"));
+        layout[0] = 2;
+        assert_eq!(disk_id(&layout), None);
     }
 
     #[test]

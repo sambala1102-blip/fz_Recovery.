@@ -111,13 +111,18 @@ fn details(d: &DriveInfo) -> String {
         d.mounts.join("; ")
     };
     format!(
-        "PhysicalDrive: {}\nModel: {}\nSerial: {}\nBus: {}\nTháo rời được: {}\n\
+        "PhysicalDrive: {}\nModel: {}\nSerial: {}\nNhận dạng bằng: {}\nBus: {}\nTháo rời được: {}\n\
          Dung lượng: {} ({} byte)\nSector logic / vật lý: {} / {} byte\n\
          Trạng thái: {status}\nChỉ đọc (thuộc tính đĩa): {}\nVolume: {mounts}\n\
          Đĩa hệ thống: {}",
         d.number,
         d.model,
         d.serial,
+        if d.identity.is_empty() {
+            "không có"
+        } else {
+            &d.identity
+        },
         d.bus,
         yes_no(Some(d.removable)),
         human(d.size),

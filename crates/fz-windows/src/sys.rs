@@ -13,8 +13,8 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
 use windows_sys::Win32::System::Ioctl::{
-    IOCTL_DISK_GET_DISK_ATTRIBUTES, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, IOCTL_DISK_GET_LENGTH_INFO,
-    IOCTL_STORAGE_QUERY_PROPERTY,
+    IOCTL_DISK_GET_DISK_ATTRIBUTES, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX,
+    IOCTL_DISK_GET_DRIVE_LAYOUT_EX, IOCTL_DISK_GET_LENGTH_INFO, IOCTL_STORAGE_QUERY_PROPERTY,
 };
 use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
@@ -27,6 +27,8 @@ use windows_sys::Win32::System::IO::DeviceIoControl;
 pub enum Query {
     DeviceProperty,
     AlignmentProperty,
+    DeviceIdProperty,
+    Layout,
     Geometry,
     Length,
     Attributes,
@@ -44,12 +46,15 @@ pub fn query(handle: &File, what: Query) -> io::Result<Vec<u8>> {
     let (code, input) = match what {
         Query::DeviceProperty => (IOCTL_STORAGE_QUERY_PROPERTY, property(0)),
         Query::AlignmentProperty => (IOCTL_STORAGE_QUERY_PROPERTY, property(6)),
+        Query::DeviceIdProperty => (IOCTL_STORAGE_QUERY_PROPERTY, property(2)),
+        Query::Layout => (IOCTL_DISK_GET_DRIVE_LAYOUT_EX, Vec::new()),
         Query::Geometry => (IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, Vec::new()),
         Query::Length => (IOCTL_DISK_GET_LENGTH_INFO, Vec::new()),
         Query::Attributes => (IOCTL_DISK_GET_DISK_ATTRIBUTES, Vec::new()),
         Query::VolumeExtents => (IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, Vec::new()),
     };
-    let mut output = vec![0u8; 4096];
+    // Bảng GPT 128 mục cần khoảng 18 KiB.
+    let mut output = vec![0u8; 65536];
     let mut written = 0u32;
     // SAFETY: handle còn sống suốt lời gọi; hai buffer đúng độ dài đã khai; gọi
     // đồng bộ (overlapped = null) nên Windows không giữ con trỏ sau khi trả về.

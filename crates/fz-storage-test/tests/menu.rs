@@ -80,6 +80,7 @@ fn drive(number: u32, serial: &str, system: Option<bool>) -> DriveInfo {
         number,
         model: "Giả".into(),
         serial: serial.into(),
+        identity: serial.into(),
         bus: Bus::Sata,
         removable: false,
         size: SIZE as u64,
@@ -163,7 +164,7 @@ fn bad_input_and_refused_disks_never_open() {
     assert!(out.contains("Lựa chọn không hợp lệ"));
     assert!(out.contains("Không có đĩa số '9'"));
     assert!(out.contains("đây là đĩa hệ thống"));
-    assert!(out.contains("không trả số serial"));
+    assert!(out.contains("không nhận dạng chắc chắn được"));
     assert!(out.contains("không xác định được đĩa hệ thống"));
     assert_eq!(host.opened.get(), 0);
 }

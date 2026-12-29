@@ -9,7 +9,7 @@ use fz_core::{Error, Result as FzResult};
 use fz_storage::{AlignedReader, SectorDevice, StorageReader};
 
 use crate::sys::{self, Query};
-use crate::{judge_output, parse, Bus, Device, DriveInfo, Host};
+use crate::{drop_duplicate_identities, judge_output, parse, Bus, Device, DriveInfo, Host};
 
 const SHARE_READ_WRITE: u32 = 0x1 | 0x2;
 const MAX_DISKS: u32 = 64;
@@ -51,10 +51,25 @@ fn describe(handle: &File, number: u32) -> Result<DriveInfo, String> {
     let attributes = sys::query(handle, Query::Attributes)
         .ok()
         .and_then(|b| parse::attributes(&b));
+    let identity = if descriptor.serial.is_empty() {
+        let device = sys::query(handle, Query::DeviceIdProperty)
+            .ok()
+            .and_then(|b| parse::device_id(&b))
+            .map(|id| format!("mã thiết bị {id}"));
+        device.or_else(|| {
+            sys::query(handle, Query::Layout)
+                .ok()
+                .and_then(|b| parse::disk_id(&b))
+                .map(|id| format!("mã đĩa {id}"))
+        })
+    } else {
+        Some(format!("serial {}", descriptor.serial))
+    };
     Ok(DriveInfo {
         number,
         model: descriptor.model,
         serial: descriptor.serial,
+        identity: identity.unwrap_or_default(),
         bus: Bus::from_raw(descriptor.bus),
         removable: descriptor.removable,
         size,
@@ -204,6 +219,7 @@ impl Host for WindowsHost {
             info.system = system.as_ref().map(|s| s.contains(&number));
             drives.push(info);
         }
+        drop_duplicate_identities(&mut drives);
         Ok(drives)
     }
 

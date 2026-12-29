@@ -84,6 +84,9 @@ pub struct DriveInfo {
     pub number: u32,
     pub model: String,
     pub serial: String,
+    /// Dấu nhận dạng dùng để chắc chắn đúng thiết bị: serial, nếu không có thì mã
+    /// định danh thiết bị, rồi mã đĩa trong bảng phân vùng. Rỗng: không có.
+    pub identity: String,
     pub bus: Bus,
     pub removable: bool,
     pub size: u64,
@@ -103,6 +106,7 @@ impl DriveInfo {
     pub fn same_device(&self, other: &Self) -> bool {
         self.number == other.number
             && self.serial == other.serial
+            && self.identity == other.identity
             && self.model == other.model
             && self.size == other.size
             && self.bus == other.bus
@@ -116,10 +120,24 @@ impl DriveInfo {
             None => return Some("không xác định được đĩa hệ thống"),
             Some(false) => {}
         }
-        if self.serial.is_empty() {
-            return Some("thiết bị không trả số serial, không nhận dạng chắc chắn được");
+        if self.identity.is_empty() {
+            return Some(
+                "không nhận dạng chắc chắn được (không có serial, mã thiết bị hay mã đĩa \
+                 riêng biệt)",
+            );
         }
         None
+    }
+}
+
+/// Hai đĩa đang cắm có cùng dấu nhận dạng (ví dụ đĩa nhân bản) thì dấu đó không
+/// còn phân biệt được: bỏ ở cả hai.
+pub fn drop_duplicate_identities(drives: &mut [DriveInfo]) {
+    let all: Vec<String> = drives.iter().map(|d| d.identity.clone()).collect();
+    for drive in drives {
+        if all.iter().filter(|i| **i == drive.identity).count() > 1 {
+            drive.identity.clear();
+        }
     }
 }
 
@@ -169,6 +187,30 @@ pub fn judge_output(disks: &[(u32, Bus)], source: u32) -> Result<(), String> {
 )]
 mod tests {
     use super::*;
+
+    #[test]
+    fn duplicate_identity_is_unusable() {
+        let drive = |number, identity: &str| DriveInfo {
+            number,
+            model: String::new(),
+            serial: String::new(),
+            identity: identity.into(),
+            bus: Bus::Usb,
+            removable: true,
+            size: 1,
+            logical_sector: 512,
+            physical_sector: 512,
+            offline: None,
+            read_only: None,
+            mounts: Vec::new(),
+            system: Some(false),
+        };
+        let mut drives = [drive(1, "a"), drive(2, "b"), drive(3, "a")];
+        drop_duplicate_identities(&mut drives);
+        assert!(drives[0].refusal().is_some());
+        assert!(drives[1].refusal().is_none());
+        assert!(drives[2].refusal().is_some());
+    }
 
     #[test]
     fn output_must_be_provably_elsewhere() {
