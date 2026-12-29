@@ -140,6 +140,15 @@ fn consider(
 
 /// Quét toàn bộ nguồn. `progress(đã quét, tổng)` được gọi sau mỗi khối.
 pub fn scan(source: &dyn StorageReader, progress: &mut dyn FnMut(u64, u64)) -> Result<Report> {
+    scan_with(source, progress, &mut |_| {})
+}
+
+/// Như `scan`, đồng thời đưa từng khối `CHUNK` đã đọc cho `visit`, theo đúng thứ tự.
+fn scan_with(
+    source: &dyn StorageReader,
+    progress: &mut dyn FnMut(u64, u64),
+    visit: &mut dyn FnMut(&[u8]),
+) -> Result<Report> {
     let table = fz_partition::read_table(source);
     let total = source.len();
     let mut found = BTreeMap::new();
@@ -156,6 +165,7 @@ pub fn scan(source: &dyn StorageReader, progress: &mut dyn FnMut(u64, u64)) -> R
         };
         // Sector lỗi được điền 0 và đếm lại, không dừng cả lần quét.
         unreadable = unreadable.saturating_add(read_lossy(source, offset, chunk));
+        visit(chunk);
         {
             for (i, s) in chunk.as_chunks::<STEP>().0.iter().enumerate() {
                 if s.get(3..11) != Some(b"NTFS    ".as_slice()) || hits >= MAX_HITS {

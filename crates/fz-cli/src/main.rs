@@ -10,7 +10,7 @@ use fz_ntfs::catalog::{Bitmap, Catalog};
 use fz_ntfs::record::{self, Body, ATTR_DATA};
 use fz_ntfs::volume::Volume;
 use fz_recovery::{Report, Target, Written};
-use fz_storage::{ImageReader, StorageReader};
+use fz_storage::{CachedReader, ImageReader, StorageReader};
 
 const USAGE: &str = "cách dùng:
   fz info <image> [--offset N]
@@ -98,6 +98,11 @@ fn usage() -> ExitCode {
     ExitCode::from(2)
 }
 
+/// Mở nguồn chỉ đọc, có đệm cho các lần đọc nhỏ.
+fn open_source(path: &str) -> Result<CachedReader<ImageReader>> {
+    Ok(CachedReader::new(ImageReader::open(path)?))
+}
+
 /// Lấy `--name value` ra khỏi danh sách tham số.
 fn take_option(args: &mut Vec<String>, name: &str) -> Option<String> {
     let at = args.iter().position(|a| a == name)?;
@@ -107,7 +112,7 @@ fn take_option(args: &mut Vec<String>, name: &str) -> Option<String> {
 }
 
 struct Session {
-    source: ImageReader,
+    source: CachedReader<ImageReader>,
     offset: u64,
     boot_at: Option<u64>,
 }
@@ -132,7 +137,7 @@ impl Session {
 
 fn open(path: &str, at: Location) -> Result<Session> {
     Ok(Session {
-        source: ImageReader::open(path)?,
+        source: open_source(path)?,
         offset: at.offset,
         boot_at: at.boot_at,
     })
@@ -147,7 +152,7 @@ struct Location {
 }
 
 fn remnants(path: &str, output: Option<&Path>) -> Result<()> {
-    let source = ImageReader::open(path)?;
+    let source = open_source(path)?;
     let report = fz_partition_recovery::remnant::scan(&source, &mut |done, total| {
         eprint!("\rđã quét {}/{} MiB", done >> 20, total >> 20);
     })?;
@@ -208,7 +213,7 @@ fn remnants(path: &str, output: Option<&Path>) -> Result<()> {
 }
 
 fn carve(path: &str, at: Location, free_only: bool, output: Option<&Path>) -> Result<()> {
-    let source = ImageReader::open(path)?;
+    let source = open_source(path)?;
     let mut options = Options {
         cluster: 4096,
         origin: at.offset,
@@ -274,7 +279,7 @@ fn allocated_ranges(volume: &Volume, bitmap: &Bitmap, start: u64) -> Vec<(u64, u
 }
 
 fn partitions(path: &str) -> Result<()> {
-    let source = ImageReader::open(path)?;
+    let source = open_source(path)?;
     let report = fz_partition_recovery::scan(&source, &mut |done, total| {
         eprint!("\rđã quét {}/{} MiB", done >> 20, total >> 20);
     })?;
@@ -428,7 +433,7 @@ fn read_boot(source: &impl StorageReader, offset: u64) -> Result<BootSector> {
 }
 
 fn info(path: &str, volume: u64) -> Result<()> {
-    let source = ImageReader::open(path)?;
+    let source = open_source(path)?;
     let boot = read_boot(&source, volume)?;
     println!("bytes_per_sector: {}", boot.bytes_per_sector);
     println!("cluster_size: {}", boot.cluster_size);

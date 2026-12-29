@@ -250,20 +250,41 @@ struct Scan {
     listed: BTreeMap<u64, u64>,
 }
 
-fn read_structure(source: &dyn StorageReader, at: u64, header: &[u8]) -> Option<Vec<u8>> {
+/// Khối này có sector nào mở đầu bằng cấu trúc mà `sweep` quan tâm không.
+fn has_structures(chunk: &[u8]) -> bool {
+    chunk
+        .as_chunks::<STEP>()
+        .0
+        .iter()
+        .any(|s| s.starts_with(b"FILE") || s.starts_with(b"INDX"))
+}
+
+/// Cấu trúc tại sector `index` của khối, lấy ngay trong khối đã đọc khi nằm trọn
+/// trong đó; vắt qua ranh giới khối thì đọc lại từ nguồn.
+fn structure_in(source: &dyn StorageReader, part: &[u8], index: usize, at: u64) -> Option<Vec<u8>> {
+    let from = index.checked_mul(STEP)?;
+    let header = part.get(from..)?;
     let count = usize::from(u16_at(header, 6).ok()?);
     let len = count.checked_sub(1)?.checked_mul(STEP)?;
     if !(1024..=65536).contains(&len) || !len.is_power_of_two() {
         return None;
     }
-    let mut buf = vec![0u8; len];
-    source.read_exact_at(at, &mut buf).ok()?;
-    Some(buf)
+    match header.get(..len) {
+        Some(bytes) => Some(bytes.to_vec()),
+        None => {
+            let mut buf = vec![0u8; len];
+            source.read_exact_at(at, &mut buf).ok()?;
+            Some(buf)
+        }
+    }
 }
 
+/// `wanted[i]`: khối thứ i có cấu trúc cần xem (ghi lại ở lượt đọc đầu). Khối khác
+/// không phải đọc lại.
 fn sweep(
     source: &dyn StorageReader,
     current: &[Current],
+    wanted: &[bool],
     progress: &mut dyn FnMut(u64, u64),
 ) -> Scan {
     let mut scan = Scan {
@@ -275,6 +296,7 @@ fn sweep(
     let mut chunk = vec![0u8; CHUNK];
     let mut offset = 0u64;
     let mut records = 0usize;
+    let mut wanted = wanted.iter();
     while offset < total {
         let len = usize::try_from(total.saturating_sub(offset))
             .unwrap_or(CHUNK)
@@ -282,8 +304,14 @@ fn sweep(
         let Some(part) = chunk.get_mut(..len) else {
             break;
         };
-        // Số byte hỏng đã được đếm ở lượt quét phân vùng.
-        read_lossy(source, offset, part);
+        if !wanted.next().copied().unwrap_or(true) {
+            offset = offset.saturating_add(len as u64);
+            progress(offset, total);
+            continue;
+        }
+        // Số byte hỏng đã được đếm ở lượt quét phân vùng. Khối có sector hỏng thì
+        // đọc lại từng cấu trúc, để không nhận cấu trúc có phần bị điền 0.
+        let damaged = read_lossy(source, offset, part) > 0;
         {
             for (i, s) in part.as_chunks::<STEP>().0.iter().enumerate() {
                 let is_file = s.starts_with(b"FILE");
@@ -291,7 +319,13 @@ fn sweep(
                     continue;
                 }
                 let at = offset.saturating_add((i.saturating_mul(STEP)) as u64);
-                let Some(mut buf) = read_structure(source, at, s) else {
+                // Khối hỏng: chỉ đưa phần đầu vào, buộc đọc lại từ nguồn.
+                let found = if damaged {
+                    structure_in(source, s, 0, at)
+                } else {
+                    structure_in(source, part, i, at)
+                };
+                let Some(mut buf) = found else {
                     continue;
                 };
                 if !is_file {
@@ -469,22 +503,31 @@ fn path_of(group: &Group, names: &Names, number: u64, own: &FileName) -> (String
 }
 
 /// Gộp $DATA từ base record và extension record. `clusters == None`: chưa biết hình học.
-fn data_of(group: &Group, number: u64, record: &Raw, clusters: Option<u64>) -> Option<Data> {
-    let extensions = group.iter().filter(|(_, r)| {
+/// Số base record -> các extension record của nó, theo thứ tự số record.
+type Extensions<'a> = HashMap<u64, Vec<&'a Raw>>;
+
+fn extensions_of(group: &Group) -> Extensions<'_> {
+    let mut map = Extensions::new();
+    for r in group.values().filter(|r| r.base != 0) {
+        map.entry(record_number(r.base)).or_default().push(r);
+    }
+    map
+}
+
+fn data_of(
+    extensions: &Extensions<'_>,
+    number: u64,
+    record: &Raw,
+    clusters: Option<u64>,
+) -> Option<Data> {
+    let extensions = extensions.get(&number).into_iter().flatten().filter(|r| {
         let seq = sequence(r.base);
-        r.base != 0
-            && record_number(r.base) == number
-            && (seq == record.sequence
-                || (!record.in_use && seq.wrapping_add(1) == record.sequence))
+        seq == record.sequence || (!record.in_use && seq.wrapping_add(1) == record.sequence)
     });
     let mut all: Vec<Run> = Vec::new();
     let mut sizes = None;
     let mut compressed = 0;
-    for piece in record
-        .data
-        .iter()
-        .chain(extensions.flat_map(|(_, r)| &r.data))
-    {
+    for piece in record.data.iter().chain(extensions.flat_map(|r| &r.data)) {
         match piece {
             RawData::Resident(v) => return Some(Data::Resident(v.clone())),
             RawData::Mapped {
@@ -579,6 +622,20 @@ fn lost_files(
     if lost.is_empty() {
         lost.push(Vec::new());
     }
+    // Tham chiếu thư mục cha -> nhóm duy nhất có record nằm trong đó (`None`: nhiều nhóm).
+    let mut owners: HashMap<u64, Option<usize>> = HashMap::new();
+    for (i, (_, _, g)) in groups.iter().enumerate() {
+        for n in g.values().filter_map(|r| r.name.as_ref()) {
+            owners
+                .entry(n.parent)
+                .and_modify(|old| {
+                    if *old != Some(i) {
+                        *old = None;
+                    }
+                })
+                .or_insert(Some(i));
+        }
+    }
     for (&reference, &size) in listed {
         let Some(Some((parent, name))) = names.get(&reference) else {
             continue;
@@ -592,12 +649,8 @@ fn lost_files(
         if still_there {
             continue;
         }
-        let mut owners = groups.iter().enumerate().filter(|(_, (_, _, g))| {
-            g.values()
-                .any(|r| r.name.as_ref().is_some_and(|n| n.parent == *parent))
-        });
-        let owner = match (owners.next(), owners.next()) {
-            (Some((i, _)), None) => i,
+        let owner = match owners.get(parent) {
+            Some(&Some(i)) => i,
             _ if groups.len() <= 1 => 0,
             _ => continue,
         };
@@ -624,14 +677,17 @@ fn lost_files(
     lost
 }
 
-/// Quét toàn bộ nguồn hai lượt: tìm volume, rồi gom record còn sót.
+/// Tìm volume, rồi gom record còn sót. Lượt sau chỉ đọc lại khối có cấu trúc NTFS.
 pub fn scan(
     source: &dyn StorageReader,
     progress: &mut dyn FnMut(u64, u64),
 ) -> Result<RemnantReport> {
-    let report = crate::scan(source, progress)?;
+    let mut wanted = Vec::new();
+    let report = crate::scan_with(source, progress, &mut |chunk| {
+        wanted.push(has_structures(chunk));
+    })?;
     let current = current_volumes(source, &report.candidates);
-    let mut found = sweep(source, &current, progress);
+    let mut found = sweep(source, &current, &wanted, progress);
     // Nhóm chỉ có file hệ thống (ví dụ $MFTMirr) không có gì để khôi phục.
     found
         .groups
@@ -673,6 +729,7 @@ pub fn scan(
         };
         let start = shape.map_or(0, |g| g.start);
         let clusters = shape.map(|g| total_clusters(source, g.start, g.cluster_size));
+        let extensions = extensions_of(&group);
         for (&number, raw) in &group {
             if raw.base != 0 || raw.is_directory || number < FIRST_USER_RECORD {
                 continue;
@@ -684,7 +741,7 @@ pub fn scan(
                     false,
                 ),
             };
-            let data = data_of(&group, number, raw, clusters);
+            let data = data_of(&extensions, number, raw, clusters);
             let (status, note) = match &data {
                 _ if raw.unsupported => (
                     Status::MetadataOnly,
@@ -723,4 +780,50 @@ pub fn scan(
         current_volumes: current.iter().map(|c| c.start).collect(),
         filesystems,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn raw(sequence: u16, base: u64, first_vcn: u64, byte: u8) -> Raw {
+        Raw {
+            sequence,
+            in_use: true,
+            is_directory: false,
+            base,
+            name: None,
+            // Run list: `byte` cluster, bắt đầu tại LCN 1.
+            data: vec![RawData::Mapped {
+                first_vcn,
+                size: 8192,
+                initialized: 8192,
+                unit: 0,
+                mapping: vec![0x11, byte, 1, 0],
+            }],
+            index: None,
+            unsupported: false,
+            times: None,
+        }
+    }
+
+    #[test]
+    fn data_joins_only_own_extensions() {
+        let base = 40u64 | (3 << 48);
+        let group = Group::from([
+            (40, raw(3, 0, 0, 1)),
+            (41, raw(1, base, 1, 1)),
+            // Sai sequence và khác base: không được gộp.
+            (42, raw(1, 40 | (9 << 48), 2, 1)),
+            (43, raw(1, 99 | (3 << 48), 3, 1)),
+        ]);
+        let record = group.get(&40).unwrap();
+        let Some(Data::Mapped { runs, size, .. }) =
+            data_of(&extensions_of(&group), 40, record, Some(100))
+        else {
+            panic!("thiếu $DATA");
+        };
+        assert_eq!(size, 8192);
+        assert_eq!(runs.iter().map(|r| r.vcn).collect::<Vec<_>>(), [0, 1]);
+    }
 }

@@ -1,7 +1,9 @@
 //! Truy cập nguồn dữ liệu CHỈ ĐỌC. Crate này cố ý không có API ghi.
 
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::path::Path;
+use std::sync::Mutex;
 
 use fz_core::{Error, Result};
 
@@ -107,6 +109,83 @@ impl StorageReader for ImageReader {
     }
 }
 
+/// Kích thước một khối đệm và số khối giữ lại.
+const BLOCK: usize = 256 * 1024;
+const SLOTS: usize = 8;
+
+/// Đệm đọc cho các lần đọc nhỏ, rải rác (MFT record, INDX). Chỉ đổi số lần đọc
+/// nguồn, không đổi dữ liệu: khối nào đọc lỗi thì đọc thẳng đúng phần được yêu cầu.
+pub struct CachedReader<R> {
+    inner: R,
+    cache: Mutex<Cache>,
+}
+
+#[derive(Default)]
+struct Cache {
+    /// Khối dùng gần nhất đứng cuối.
+    blocks: Vec<(u64, Vec<u8>)>,
+    failed: BTreeSet<u64>,
+}
+
+impl<R: StorageReader> CachedReader<R> {
+    pub fn new(inner: R) -> Self {
+        Self {
+            inner,
+            cache: Mutex::default(),
+        }
+    }
+
+    /// Chép phần nằm trong một khối đệm. `None`: để nguồn tự đọc.
+    fn cached(&self, offset: u64, buf: &mut [u8]) -> Option<usize> {
+        let block = BLOCK as u64;
+        let number = offset.checked_div(block)?;
+        let start = number.checked_mul(block)?;
+        let within = usize::try_from(offset.checked_sub(start)?).ok()?;
+        let mut cache = self.cache.lock().ok()?;
+        if let Some(i) = cache.blocks.iter().position(|(n, _)| *n == number) {
+            let hit = cache.blocks.remove(i);
+            cache.blocks.push(hit);
+        } else {
+            if cache.failed.contains(&number) {
+                return None;
+            }
+            let len = usize::try_from(self.inner.len().checked_sub(start)?)
+                .unwrap_or(BLOCK)
+                .min(BLOCK);
+            let mut data = if cache.blocks.len() >= SLOTS {
+                cache.blocks.remove(0).1
+            } else {
+                Vec::new()
+            };
+            data.resize(len, 0);
+            if self.inner.read_exact_at(start, &mut data).is_err() {
+                cache.failed.insert(number);
+                return None;
+            }
+            cache.blocks.push((number, data));
+        }
+        let data = cache.blocks.last()?.1.get(within..)?;
+        let n = data.len().min(buf.len());
+        buf.get_mut(..n)?.copy_from_slice(data.get(..n)?);
+        (n > 0).then_some(n)
+    }
+}
+
+impl<R: StorageReader> StorageReader for CachedReader<R> {
+    fn len(&self) -> u64 {
+        self.inner.len()
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        if buf.len() < BLOCK {
+            if let Some(n) = self.cached(offset, buf) {
+                return Ok(n);
+            }
+        }
+        self.inner.read_at(offset, buf)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -147,6 +226,48 @@ mod tests {
         assert_eq!(read_lossy(&OneBadSector, 0, &mut buf), 512);
         assert_eq!(buf.iter().filter(|&&b| b == 0).count(), 512);
         assert_eq!((buf[8191], buf[8192], buf[8704]), (7, 0, 7));
+    }
+
+    #[test]
+    fn cache_returns_same_bytes_across_blocks() {
+        struct Pattern;
+        impl StorageReader for Pattern {
+            fn len(&self) -> u64 {
+                3_000_000
+            }
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+                let left = usize::try_from(self.len().saturating_sub(offset)).unwrap();
+                let n = buf.len().min(left);
+                for (i, b) in buf.iter_mut().take(n).enumerate() {
+                    *b = ((offset as usize + i) % 251) as u8;
+                }
+                Ok(n)
+            }
+        }
+        let cached = CachedReader::new(Pattern);
+        for (at, len) in [
+            (0usize, 1024usize),
+            (BLOCK - 100, 4096),
+            (BLOCK * 9, 512),
+            (0, 1024),
+            (2_999_000, 1000),
+            (100, BLOCK * 2),
+        ] {
+            let (mut a, mut b) = (vec![0u8; len], vec![0u8; len]);
+            Pattern.read_exact_at(at as u64, &mut a).unwrap();
+            cached.read_exact_at(at as u64, &mut b).unwrap();
+            assert_eq!(a, b, "offset {at}");
+        }
+        assert!(cached.read_exact_at(2_999_900, &mut [0u8; 512]).is_err());
+    }
+
+    #[test]
+    fn cache_keeps_bad_sector_behaviour() {
+        let cached = CachedReader::new(OneBadSector);
+        let mut buf = vec![0u8; 65536];
+        assert_eq!(read_lossy(&cached, 0, &mut buf), 512);
+        assert!(cached.read_exact_at(0, &mut [0u8; 1024]).is_ok());
+        assert!(cached.read_exact_at(8192, &mut [0u8; 512]).is_err());
     }
 
     #[test]
