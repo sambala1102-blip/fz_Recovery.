@@ -36,6 +36,74 @@ def file_name(record):
     return best
 
 
+def system_runs(img, start, b, number):
+    """[(offset byte, độ dài)] của $DATA của một file hệ thống ($LogFile là record 2)."""
+    at = start + b["mft_lcn"] * b["cluster"] + number * 1024
+    r = bytearray(img[at:at + 1024])
+    usa, count = struct.unpack_from("<HH", r, 4)
+    for i in range(1, count):
+        r[i * 512 - 2:i * 512] = r[usa + 2 * i:usa + 2 * i + 2]
+    at = struct.unpack_from("<H", r, 20)[0]
+    while struct.unpack_from("<I", r, at)[0] != 0x80:
+        at += struct.unpack_from("<I", r, at + 4)[0]
+    pos = at + struct.unpack_from("<H", r, at + 32)[0]
+    runs, lcn = [], 0
+    while r[pos]:
+        n, m = r[pos] & 15, r[pos] >> 4
+        length = int.from_bytes(r[pos + 1:pos + 1 + n], "little")
+        lcn += int.from_bytes(r[pos + 1 + n:pos + 1 + n + m], "little", signed=True)
+        runs.append((start + lcn * b["cluster"], length * b["cluster"]))
+        pos += 1 + n + m
+    return runs
+
+
+def occurrences(img, needle, limit=64):
+    at, found = img.find(needle), []
+    while at >= 0 and len(found) < limit:
+        found.append(at)
+        at = img.find(needle, at + 2)
+    return found
+
+
+def inside(at, runs):
+    return any(a <= at < a + n for a, n in runs)
+
+
+def logfile_report(pre, post, start, old, new, folders, files):
+    """$LogFile có giữ bản sao tên thư mục và record đã mất không?"""
+    before, after = system_runs(pre, start, old, 2), system_runs(post, start, new, 2)
+    size = sum(n for _, n in before)
+    print(f"$LogFile cũ {size >> 20} MiB tại {[a for a, _ in before]}; mới {sum(n for _, n in after) >> 20} MiB tại {[a for a, _ in after]}")
+    pages = {"còn nguyên": 0, "toàn 0xFF": 0, "toàn 0": 0, "đã đổi": 0}
+    for a, n in before:
+        for at in range(a, a + n, 4096):
+            was, now = pre[at:at + 4096], post[at:at + 4096]
+            if was == now and any(was) and was != b"\xff" * 4096:
+                pages["còn nguyên"] += 1
+            elif now == b"\xff" * 4096:
+                pages["toàn 0xFF"] += 1
+            elif not any(now):
+                pages["toàn 0"] += 1
+            else:
+                pages["đã đổi"] += 1
+    print(f"trang 4 KiB của $LogFile cũ sau format: {pages}")
+    for label, names in (("tên thư mục", folders), ("tên file đầu tiên", files)):
+        in_pre = in_post = 0
+        where = {}
+        for name in names:
+            needle = name.encode("utf-16-le")
+            in_pre += any(inside(at, before) for at in occurrences(pre, needle))
+            found = occurrences(post, needle)
+            in_post += bool(found)
+            for at in found:
+                block = at - (at - start) % 4096
+                kind = ("$LogFile" if inside(at, before) or inside(at, after)
+                        else "INDX" if post[block:block + 4] == b"INDX" else "chỗ khác")
+                where[kind] = where.get(kind, 0) + 1
+        print(f"{label} ({len(names)}): có trong $LogFile trước format {in_pre}, "
+              f"còn đâu đó sau format {in_post}, vị trí {where}")
+
+
 def state(before, after):
     if before == after:
         return "còn nguyên"
@@ -94,6 +162,11 @@ def main():
         for s, found in sorted(numbers.items()):
             print(f"  {s}: record số {min(found)}..{max(found)}")
         print(f"bản ghi INDX cũ: {tally(indx)}")
+
+        folders = sorted({n.split("\\")[0] for n in heads.values() if "\\" in n})
+        first = sorted(n.rsplit("\\", 1)[-1] for n in heads.values())
+        first = sorted(first, key=lambda n: (len(n), n))[:40]
+        logfile_report(pre, post, start, old, new, folders, first)
 
         # Tên của file đã mất record còn xuất hiện ở đâu sau format?
         gone = sorted({r for r in lost_names})[:200]
