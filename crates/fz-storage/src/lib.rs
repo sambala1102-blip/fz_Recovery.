@@ -1,5 +1,8 @@
 //! Truy cập nguồn dữ liệu CHỈ ĐỌC. Crate này cố ý không có API ghi.
 
+mod aligned;
+pub use aligned::{AlignedReader, SectorDevice};
+
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::path::Path;
@@ -69,7 +72,7 @@ pub fn read_lossy(source: &dyn StorageReader, offset: u64, buf: &mut [u8]) -> u6
     lost
 }
 
-/// File image raw (.img, .dd). Thiết bị vật lý chưa được hỗ trợ.
+/// File image raw (.img, .dd). Thiết bị vật lý dùng `AlignedReader`.
 pub struct ImageReader {
     file: File,
     len: u64,

@@ -29,13 +29,13 @@ jobs:
         run: rustup show
       - name: Build fz.exe
         working-directory: ${{ runner.temp }}/src
-        run: cargo build --release --locked -p fz-cli
+        run: cargo build --release --locked -p fz-cli -p fz-storage-test
       - name: Đóng gói
         working-directory: ${{ runner.temp }}/src
         run: |
           New-Item -ItemType Directory dist | Out-Null
-          Copy-Item target/release/fz.exe, README.md dist/
-          (Get-FileHash dist/fz.exe -Algorithm SHA256).Hash | Out-File dist/fz.exe.sha256
+          Copy-Item target/release/fz.exe, target/release/fz-storage-test.exe, README.md dist/
+          Get-ChildItem dist/*.exe | ForEach-Object { "$((Get-FileHash $_ -Algorithm SHA256).Hash)  $($_.Name)" } | Out-File dist/SHA256.txt
       - uses: actions/upload-artifact@v4
         with:
           name: fz-windows-x64
@@ -43,6 +43,9 @@ jobs:
       - name: Unit test trên Windows
         working-directory: ${{ runner.temp }}/src
         run: cargo test --workspace --locked
+      - name: Đọc ổ đĩa vật lý (VHD gắn thành PhysicalDrive)
+        working-directory: ${{ runner.temp }}/src
+        run: ./tests/windows_physical.ps1
       - name: Kịch bản trên NTFS thật của Windows
         working-directory: ${{ runner.temp }}/src
         run: ./tests/windows_scenarios.ps1

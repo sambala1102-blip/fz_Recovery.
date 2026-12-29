@@ -1,0 +1,88 @@
+# fz-storage-test trên một VHD cố định gắn thành PhysicalDrive. Cần quyền quản trị.
+# Chỉ ghi lên VHD do chính script này tạo, không đụng đĩa khác.
+param([string]$Exe = "target/release/fz-storage-test.exe", [string]$Work = "$env:RUNNER_TEMP/fz-physical")
+$ErrorActionPreference = "Stop"
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new()
+$env:PYTHONUTF8 = "1"
+$Exe = (Resolve-Path $Exe).Path
+$Reports = Join-Path (Split-Path $Exe) "fz-reports"
+New-Item -ItemType Directory -Force $Work | Out-Null
+$vhd = Join-Path $Work "nguon.vhd"
+$copy = Join-Path $Work "banchep.vhd"
+$script:failed = @()
+
+function Check([string]$name, [bool]$ok) {
+    Write-Host "$(if ($ok) {'ĐẠT '} else {'HỎNG'}) $name"
+    if (-not $ok) { $script:failed += $name }
+}
+function DiskPart-Run([string[]]$lines) {
+    $file = Join-Path $Work "diskpart.txt"
+    Set-Content $file $lines -Encoding ascii
+    $out = diskpart /s $file
+    if ($LASTEXITCODE) { throw "diskpart: $out" }
+}
+function Menu([string[]]$keys) {
+    $in = Join-Path $Work "in.txt"; $out = Join-Path $Work "out.txt"
+    Set-Content $in ($keys + "0") -Encoding ascii
+    cmd /c "`"$Exe`" < `"$in`" > `"$out`" 2>&1"
+    $text = Get-Content $out -Raw -Encoding utf8
+    # Bỏ phần menu lặp lại cho log gọn.
+    Write-Host (($text -replace "(?s)=+ FZ STORAGE TEST =+.*?quay lại menu\.", "---") -replace "\r[^\n]*(?=\r)", "")
+    $text
+}
+function Payload-Hash([string]$path) {
+    python -c "import hashlib,sys; d=open(sys.argv[1],'rb').read(); print(hashlib.sha256(d[:-512]).hexdigest())" $path
+}
+
+DiskPart-Run @("create vdisk file=`"$vhd`" maximum=256 type=fixed", "attach vdisk",
+    "create partition primary", "format fs=ntfs quick label=FZPHYS", "assign letter=T")
+Start-Sleep 3
+1..50 | ForEach-Object { Set-Content "T:\tep$_.txt" ("du lieu thu $_ " * 500) }
+Write-VolumeCache -DriveLetter T
+DiskPart-Run @("select vdisk file=`"$vhd`"", "detach vdisk")
+Copy-Item $vhd $copy
+$expected = Payload-Hash $copy
+
+# A: gắn chỉ đọc (Windows không ghi được), đối chiếu với bản chép.
+DiskPart-Run @("select vdisk file=`"$vhd`"", "attach vdisk readonly")
+Start-Sleep 5
+$n = (Get-DiskImage -ImagePath $vhd).Number
+$sys = (Get-Partition -DriveLetter C).DiskNumber
+Write-Host "=== đĩa VHD $n, đĩa hệ thống $sys"
+$text = Menu @("1", "2", "$n")
+Check "liệt kê thấy đĩa VHD và đĩa hệ thống được đánh dấu" ($text -match "Disk $n " -and $text -match "Disk $sys [^\n]*HỆ THỐNG")
+$text = Menu @("3", "$sys")
+Check "từ chối đĩa hệ thống" ($text -match "TỪ CHỐI: đây là đĩa hệ thống" -and $text -notmatch "Kết quả:")
+$text = Menu @("3", "$n", "c", "4", "$n", "", "c", "5", "$n", "c", "6", "$n", "", "c",
+    "7", "$n", "c", "8", "$n", "c", "9", "$n", $copy, "c")
+Check "7 bài kiểm tra đều PASS" ((([regex]::Matches($text, "Kết quả: PASS")).Count -eq 7) -and $text -notmatch "Kết quả: FAIL")
+Check "SHA-256 của thiết bị khớp file VHD" ($text.Contains($expected))
+DiskPart-Run @("select vdisk file=`"$vhd`"", "detach vdisk")
+
+# B: gắn ghi được nhưng Offline: băm, chạy các bài đọc, băm lại.
+DiskPart-Run @("select vdisk file=`"$vhd`"", "attach vdisk")
+Start-Sleep 5
+$n = (Get-DiskImage -ImagePath $vhd).Number
+Set-Disk -Number $n -IsOffline $true
+Start-Sleep 3
+$text = Menu @("8", "$n", "c", "3", "$n", "c", "5", "$n", "c", "6", "$n", "", "c", "7", "$n", "c", "8", "$n", "c")
+$hashes = [regex]::Matches($text, "SHA-256: ([0-9a-f]{64})") | ForEach-Object { $_.Groups[1].Value }
+Check "đọc được đĩa Offline" ($text -match "Trạng thái: Offline" -and $text -notmatch "Kết quả: FAIL")
+Check "mã băm thiết bị trước và sau khi kiểm tra giống nhau" ($hashes.Count -ge 2 -and $hashes[0] -eq $hashes[-1])
+Set-Disk -Number $n -IsOffline $false
+Start-Sleep 5
+
+# C: thư mục báo cáo trên chính đĩa nguồn, trực tiếp và qua junction.
+$letter = (Get-Partition -DiskNumber $n | Where-Object DriveLetter | Select-Object -First 1).DriveLetter
+Remove-Item -Recurse -Force $Reports -ErrorAction SilentlyContinue
+$junction = $Reports
+New-Item -ItemType Junction -Path $junction -Target "${letter}:\" | Out-Null
+$text = Menu @("3", "$n", "${letter}:\bao-cao", "")
+Check "từ chối báo cáo qua junction và trực tiếp trên đĩa nguồn" (
+    ([regex]::Matches($text, "chính đĩa nguồn")).Count -ge 2 -and $text -notmatch "Kết quả:")
+Check "không tạo gì trên đĩa nguồn" (-not (Test-Path "${letter}:\bao-cao") -and -not (Get-ChildItem "${letter}:\" -Filter "*.txt" | Where-Object Name -like "*disk*"))
+cmd /c rmdir "$junction"
+DiskPart-Run @("select vdisk file=`"$vhd`"", "detach vdisk")
+Remove-Item $vhd, $copy
+
+if ($script:failed) { throw "không đạt: $($script:failed -join '; ')" }
