@@ -57,11 +57,18 @@ def system_runs(img, start, b, number):
     return runs
 
 
-def occurrences(img, needle, limit=64):
-    at, found = img.find(needle), []
-    while at >= 0 and len(found) < limit:
-        found.append(at)
-        at = img.find(needle, at + 2)
+def occurrences(img, needles, limit=64):
+    """{needle: [vị trí]} trong một lượt quét, dựa trên phần đầu chung của các needle."""
+    common = os.path.commonprefix(sorted(needles))
+    sizes = sorted({len(n) for n in needles})
+    found = {}
+    at = img.find(common) if needles else -1
+    while at >= 0:
+        for size in sizes:
+            key = img[at:at + size]
+            if key in needles and len(found.get(key, ())) < limit:
+                found.setdefault(key, []).append(at)
+        at = img.find(common, at + 2)
     return found
 
 
@@ -90,10 +97,11 @@ def logfile_report(pre, post, start, old, new, folders, files):
     for label, names in (("tên thư mục", folders), ("tên file đầu tiên", files)):
         in_pre = in_post = 0
         where = {}
-        for name in names:
-            needle = name.encode("utf-16-le")
-            in_pre += any(inside(at, before) for at in occurrences(pre, needle))
-            found = occurrences(post, needle)
+        needles = {name.encode("utf-16-le") for name in names}
+        earlier, later = occurrences(pre, needles), occurrences(post, needles)
+        for needle in needles:
+            in_pre += any(inside(at, before) for at in earlier.get(needle, []))
+            found = later.get(needle, [])
             in_post += bool(found)
             for at in found:
                 block = at - (at - start) % 4096
