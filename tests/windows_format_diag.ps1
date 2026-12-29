@@ -14,11 +14,8 @@ function DiskPart-Run([string[]]$lines) {
 }
 
 $cases = @(
-    @{ Id = "A"; MB = 512;  Files = 25;   Trim = $true  }
-    @{ Id = "B"; MB = 512;  Files = 25;   Trim = $false }
-    @{ Id = "C"; MB = 512;  Files = 3000; Trim = $false }
-    @{ Id = "D"; MB = 4096; Files = 3000; Trim = $true  }
-    @{ Id = "E"; MB = 4096; Files = 3000; Trim = $false }
+    # Cây ba tầng, gần với dữ liệu thật hơn: gốc\nhóm\thư mục\file.
+    @{ Id = "F"; MB = 4096; Files = 3000; Trim = $false; Prefix = "Dữ liệu\" }
 )
 
 fsutil behavior query DisableDeleteNotify
@@ -37,7 +34,7 @@ foreach ($c in $cases) {
     $data = [byte[]]::new(6000)
     $hashes = @{}
     foreach ($i in 1..$c.Files) {
-        $name = "thư mục $($i % 20)\tệp số $i.dat"
+        $name = "$($c.Prefix)thư mục $($i % 20)\tệp số $i.dat"
         New-Item -ItemType Directory -Force (Split-Path "T:\$name") | Out-Null
         $random.NextBytes($data)
         [IO.File]::WriteAllBytes("T:\$name", $data)
@@ -66,6 +63,8 @@ foreach ($c in $cases) {
     foreach ($f in $got) { $content[(Get-FileHash -LiteralPath $f.FullName).Hash] = $f.FullName }
     $right = @($hashes.Keys | Where-Object { $content.ContainsKey($hashes[$_]) })
     $placed = @($right | Where-Object { $content[$hashes[$_]].EndsWith("\$_") })
+    $tail = @($right | Where-Object { $content[$hashes[$_]].EndsWith("\" + $_.Substring($c.Prefix.Length)) })
+    Write-Host "đúng tên + thư mục con (bỏ thư mục gốc): $($tail.Count)/$($c.Files)"
     Write-Host "fz ghi ra $($got.Count) file; đúng nội dung $($right.Count)/$($c.Files), đúng cả đường dẫn $($placed.Count)/$($c.Files)"
     if ($got.Count) { Write-Host "ví dụ đường dẫn: $($got[0].FullName.Substring($out.Length))" }
     if (Test-Path "$out/fz-report.csv") {
