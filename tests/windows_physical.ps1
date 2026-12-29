@@ -85,4 +85,40 @@ cmd /c rmdir "$junction"
 DiskPart-Run @("select vdisk file=`"$vhd`"", "detach vdisk")
 Remove-Item $vhd, $copy
 
+# D: xoá vào Thùng rác rồi Empty, quét thẳng PhysicalDrive (mục 11) và chấm điểm.
+Add-Type -AssemblyName Microsoft.VisualBasic
+$vhd = Join-Path $Work "rac.vhd"
+$originals = Join-Path $Work "goc"
+$out = Join-Path $Work "cuu"
+DiskPart-Run @("create vdisk file=`"$vhd`" maximum=512 type=fixed", "attach vdisk",
+    "create partition primary", "format fs=ntfs quick label=FZRAC", "assign letter=T")
+Start-Sleep 3
+New-Item -ItemType Directory -Force "$originals\Dự án" | Out-Null
+$random = [Random]::new(5)
+1..30 | ForEach-Object {
+    $data = [byte[]]::new(200 + $_ * 7000)
+    $random.NextBytes($data)
+    [IO.File]::WriteAllBytes("$originals\Dự án\tệp $_.dat", $data)
+}
+Copy-Item -Recurse "$originals\Dự án" "T:\Dự án"
+Write-VolumeCache -DriveLetter T
+Start-Sleep 3
+[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory("T:\Dự án", "OnlyErrorDialogs", "SendToRecycleBin")
+Write-VolumeCache -DriveLetter T
+Start-Sleep 3
+Clear-RecycleBin -DriveLetter T -Force
+Write-VolumeCache -DriveLetter T
+Start-Sleep 5
+$n = (Get-DiskImage -ImagePath $vhd).Number
+Set-Disk -Number $n -IsOffline $true
+Start-Sleep 3
+Remove-Item -Recurse -Force $Reports -ErrorAction SilentlyContinue
+$text = Menu @("8", "$n", "c", "11", "$n", "1", "c", $out, $originals, "8", "$n", "c")
+Check "mục 11 cứu đủ 30/30 file đã Empty, đúng nội dung và tên" ($text -match "đúng nội dung 30/30, đúng cả tên 30/30")
+$hashes = [regex]::Matches($text, "SHA-256: ([0-9a-f]{64})") | ForEach-Object { $_.Groups[1].Value }
+Check "đĩa không đổi sau khi quét và phục hồi" ($hashes.Count -ge 2 -and $hashes[0] -eq $hashes[-1])
+Set-Disk -Number $n -IsOffline $false
+DiskPart-Run @("select vdisk file=`"$vhd`"", "detach vdisk")
+Remove-Item $vhd
+
 if ($script:failed) { throw "không đạt: $($script:failed -join '; ')" }

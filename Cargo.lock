@@ -104,6 +104,11 @@ version = "0.1.0"
 dependencies = [
  "fz-core",
  "fz-integrity",
+ "fz-metadata-recovery",
+ "fz-ntfs",
+ "fz-partition",
+ "fz-recovery",
+ "fz-recycle-bin",
  "fz-storage",
  "fz-windows",
 ]

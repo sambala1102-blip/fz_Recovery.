@@ -7,6 +7,11 @@ publish.workspace = true
 [dependencies]
 fz-core = { path = "../fz-core" }
 fz-integrity = { path = "../fz-integrity" }
+fz-metadata-recovery = { path = "../fz-metadata-recovery" }
+fz-ntfs = { path = "../fz-ntfs" }
+fz-partition = { path = "../fz-partition" }
+fz-recovery = { path = "../fz-recovery" }
+fz-recycle-bin = { path = "../fz-recycle-bin" }
 fz-storage = { path = "../fz-storage" }
 fz-windows = { path = "../fz-windows" }
 

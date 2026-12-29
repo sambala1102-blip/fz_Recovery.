@@ -2,6 +2,7 @@
 //! menu chạy thử được bằng thiết bị giả.
 
 mod checks;
+mod recover;
 
 use std::fs;
 use std::io::{self, BufRead, Write};
@@ -56,6 +57,7 @@ const MENU: &str = "
  [8]  Tính SHA-256 toàn bộ thiết bị
  [9]  So sánh file image với thiết bị (ImageReader và PhysicalDriveReader)
  [10] Xem lịch sử và kết quả kiểm thử
+ [11] TÌM VÀ PHỤC HỒI FILE ĐÃ XOÁ trên thiết bị NTFS
  [0]  Thoát
  Ctrl+C trong lúc đang đọc: dừng và quay lại menu.";
 
@@ -199,7 +201,8 @@ impl<'a, R: BufRead, W: Write> App<'a, R, W> {
                 "8" => self.test(Test::Hash)?,
                 "9" => self.test(Test::Compare)?,
                 "10" => self.history()?,
-                _ => writeln!(self.out, "Lựa chọn không hợp lệ, hãy nhập số từ 0 đến 10.")?,
+                "11" => self.recover()?,
+                _ => writeln!(self.out, "Lựa chọn không hợp lệ, hãy nhập số từ 0 đến 11.")?,
             }
         }
     }

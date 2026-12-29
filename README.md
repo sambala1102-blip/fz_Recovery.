@@ -36,7 +36,7 @@ So kết quả: cột `sha256` trong `fz-report.csv` với cột `Hash` trong `g
 
 ## Kiểm tra đọc ổ đĩa vật lý (fz-storage-test.exe)
 
-Giai đoạn 1: chỉ kiểm tra tầng đọc thiết bị. `fz.exe` chưa đọc ổ thật.
+Mục 1–10 kiểm tra tầng đọc thiết bị. Mục 11 tìm và phục hồi file đã xoá trên volume NTFS. `fz.exe` chưa đọc ổ thật.
 
 1. Tải `fz-windows-x64` từ tab Actions, giải nén vào một ổ **không phải** ổ sẽ test.
 2. Chuột phải `fz-storage-test.exe`, chọn **Run as administrator**.
@@ -51,6 +51,16 @@ Thứ tự nên chạy cho mỗi thiết bị: 1, 2, 3, 4, 5, 6, rồi 8 hai l�
 
 Mục 9 so file image với đĩa. Với VHD: tạo VHD **cố định**, chép file VHD ra bản thứ hai khi đã gỡ,
 gắn lại bản gốc ở chế độ chỉ đọc (`attach vdisk readonly`), rồi so bản chép với đĩa VHD.
+
+### Thử phục hồi file đã xoá (mục 11)
+
+1. Giữ một bản gốc của dữ liệu thử ở ổ khác, rồi chép vào ổ test (NTFS).
+2. Xoá vào Thùng rác, Empty, chờ vài giây. Đặt đĩa Offline bằng Disk Management.
+3. Mục 11: chọn đĩa, chọn `1` (Thùng rác), gõ `c`.
+4. Nhập thư mục lưu mới hoặc trống, **trên ổ khác**. Nhập thư mục bản gốc để chương trình chấm điểm.
+
+SSD đang bật TRIM thường trả về file toàn số 0 sau khi Empty. Muốn so sánh, chạy thêm một lượt đã tắt TRIM:
+`fsutil behavior set DisableDeleteNotify NTFS 1` (bật lại bằng `... NTFS 0`), đặt trước khi xoá file.
 
 Đã kiểm chứng: VHD 256 MB trên máy Windows của GitHub. **Chưa xác minh:** SATA, NVMe, USB Flash,
 hộp USB-SATA, đĩa sector 4096 thật, rút thiết bị thật khi đang đọc.
