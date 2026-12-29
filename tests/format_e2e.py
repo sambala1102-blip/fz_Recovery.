@@ -171,6 +171,10 @@ def main():
         print(f"  đã xóa trắng {hit} record")
         log, files = recover(image, work, "cut")
         report(truth, files)
+        listed = [line.split("\t")[2].rsplit("\\", 1)[-1]
+                  for line in log.splitlines() if line.startswith("MetadataOnly")]
+        print(f"  chỉ còn tên: {len(listed)} mục")
+        check("file mất record vẫn được kể tên", len(listed) >= 30)
         orphans = sum(p.startswith("$Orphan") for _, _, p in files)
         print(f"  file đặt dưới $Orphan: {orphans}")
         for folder in ("Nhiều file", "Ảnh gia đình", "Kế toán"):

@@ -127,18 +127,23 @@ pub struct Written {
     pub path: PathBuf,
     pub size: u64,
     pub sha256: String,
+    /// File khác rỗng nhưng mọi byte là 0: thường là dữ liệu đã bị TRIM hoặc ghi đè.
+    pub all_zero: bool,
 }
 
 struct Hashing<W> {
     inner: W,
     hash: Sha256,
     size: u64,
+    nonzero: bool,
 }
 
 impl<W: Write> Write for Hashing<W> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         let n = self.inner.write(buf)?;
-        self.hash.update(buf.get(..n).unwrap_or(buf));
+        let written = buf.get(..n).unwrap_or(buf);
+        self.hash.update(written);
+        self.nonzero = self.nonzero || written.iter().any(|&b| b != 0);
         self.size = self.size.saturating_add(n as u64);
         Ok(n)
     }
@@ -166,6 +171,7 @@ pub fn write_new(
         inner: file,
         hash: Sha256::new(),
         size: 0,
+        nonzero: false,
     };
     let filled = fill(&mut out).and_then(|()| Ok(out.flush()?));
     if let Err(e) = filled {
@@ -177,6 +183,7 @@ pub fn write_new(
     Ok(Written {
         path,
         size: out.size,
+        all_zero: out.size > 0 && !out.nonzero,
         sha256: out.hash.finish_hex(),
     })
 }
@@ -348,6 +355,19 @@ mod tests {
         assert!(result.is_err());
         assert!(!dir.join("a.bin").exists());
         assert_eq!(fs::read(dir.join("a.bin.fz-incomplete")).unwrap(), b"half");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn flags_content_that_is_only_zeros() {
+        let dir = std::env::temp_dir().join(format!("fz-zero-{}", std::process::id()));
+        let zero = write_new(&dir, "z", |w| Ok(w.write_all(&[0; 9])?)).unwrap();
+        let data = write_new(&dir, "d", |w| Ok(w.write_all(&[0, 1])?)).unwrap();
+        let empty = write_new(&dir, "e", |_| Ok(())).unwrap();
+        assert_eq!(
+            (zero.all_zero, data.all_zero, empty.all_zero),
+            (true, false, false)
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 

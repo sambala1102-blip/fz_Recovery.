@@ -28,6 +28,8 @@ const USAGE: &str = "cách dùng:
 
 /// Số mục không ghi được; khác 0 thì chương trình phải báo thất bại.
 static FAILED: AtomicU64 = AtomicU64::new(0);
+/// Số file ghi ra mà toàn byte 0.
+static ZEROED: AtomicU64 = AtomicU64::new(0);
 
 fn main() -> ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
@@ -67,18 +69,28 @@ fn main() -> ExitCode {
         _ => return usage(),
     };
     match result {
-        Ok(()) => match FAILED.load(Ordering::Relaxed) {
-            0 => ExitCode::SUCCESS,
-            n => {
-                eprintln!("fz: {n} lỗi ghi, kết quả KHÔNG đầy đủ (xem fz-report.csv)");
-                ExitCode::FAILURE
-            }
-        },
+        Ok(()) => finish(),
         Err(e) => {
             eprintln!("fz: {e}");
             ExitCode::FAILURE
         }
     }
+}
+
+/// Lệnh đã chạy hết: tổng kết cảnh báo và chọn mã thoát.
+fn finish() -> ExitCode {
+    let zeroed = ZEROED.load(Ordering::Relaxed);
+    if zeroed > 0 {
+        eprintln!(
+            "cảnh báo: {zeroed} file ghi ra TOÀN SỐ 0, nhiều khả năng dữ liệu đã bị TRIM hoặc ghi đè"
+        );
+    }
+    let failed = FAILED.load(Ordering::Relaxed);
+    if failed > 0 {
+        eprintln!("fz: {failed} lỗi ghi, kết quả KHÔNG đầy đủ (xem fz-report.csv)");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
 }
 
 fn usage() -> ExitCode {
@@ -180,6 +192,18 @@ fn remnants(path: &str, output: Option<&Path>) -> Result<()> {
     }
     let total: usize = report.filesystems.iter().map(|f| f.files.len()).sum();
     println!("tổng: {total} file còn sót");
+    let readable = report
+        .filesystems
+        .iter()
+        .flat_map(|f| &f.files)
+        .filter(|f| f.data.is_some())
+        .count();
+    if readable < total || total == 0 {
+        eprintln!(
+            "gợi ý: một phần record cũ đã bị format ghi đè. Nếu nguồn là HDD, thử `fz carve` để tìm nội dung theo định dạng. \
+             SSD hoặc ổ ảo có TRIM: dữ liệu đã xoá thường không còn đọc được."
+        );
+    }
     Ok(())
 }
 
@@ -306,6 +330,10 @@ fn record(
 ) {
     let Some(report) = report else { return };
     let (written, note) = match write() {
+        Ok(Some(w)) if w.all_zero => {
+            ZEROED.fetch_add(1, Ordering::Relaxed);
+            (Some(w), format!("{note}; nội dung toàn số 0"))
+        }
         Ok(w) => (w, note.to_string()),
         Err(e) => {
             FAILED.fetch_add(1, Ordering::Relaxed);

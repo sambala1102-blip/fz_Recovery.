@@ -246,6 +246,8 @@ type Names = HashMap<u64, Option<(u64, String)>>;
 struct Scan {
     groups: BTreeMap<(u64, u32), Group>,
     names: Names,
+    /// Tham chiếu -> kích thước của các file (không phải thư mục) thấy trong INDX.
+    listed: BTreeMap<u64, u64>,
 }
 
 fn read_structure(source: &dyn StorageReader, at: u64, header: &[u8]) -> Option<Vec<u8>> {
@@ -267,6 +269,7 @@ fn sweep(
     let mut scan = Scan {
         groups: BTreeMap::new(),
         names: HashMap::new(),
+        listed: BTreeMap::new(),
     };
     let total = source.len();
     let mut chunk = vec![0u8; CHUNK];
@@ -292,7 +295,7 @@ fn sweep(
                     continue;
                 };
                 if !is_file {
-                    add_names(&mut scan.names, current, &mut buf);
+                    add_names(&mut scan, current, &mut buf);
                     continue;
                 }
                 let inside_current = current
@@ -328,7 +331,7 @@ fn sweep(
     scan
 }
 
-fn add_names(names: &mut Names, current: &[Current], buf: &mut [u8]) {
+fn add_names(scan: &mut Scan, current: &[Current], buf: &mut [u8]) {
     let Ok((dir, entries)) = index::parse_orphan_record(buf) else {
         return;
     };
@@ -343,8 +346,11 @@ fn add_names(names: &mut Names, current: &[Current], buf: &mut [u8]) {
         {
             continue;
         }
+        if !e.is_directory {
+            scan.listed.insert(e.reference, e.size);
+        }
         let value = (n.parent, n.name);
-        names
+        scan.names
             .entry(e.reference)
             .and_modify(|old| {
                 if old.as_ref() != Some(&value) {
@@ -559,6 +565,65 @@ fn assess(
     }
 }
 
+const NAME_ONLY: &str = "chỉ còn tên trong index thư mục; record đã bị ghi đè";
+
+/// File còn tên trong INDX nhưng không còn record nào. Gán cho filesystem có file
+/// cùng thư mục; không xác định được thì chỉ gán khi có đúng một filesystem.
+fn lost_files(
+    groups: &[(Option<Geometry>, u32, Group)],
+    names: &Names,
+    listed: &BTreeMap<u64, u64>,
+) -> Vec<Vec<RemnantFile>> {
+    let empty = Group::new();
+    let mut lost: Vec<Vec<RemnantFile>> = groups.iter().map(|_| Vec::new()).collect();
+    if lost.is_empty() {
+        lost.push(Vec::new());
+    }
+    for (&reference, &size) in listed {
+        let Some(Some((parent, name))) = names.get(&reference) else {
+            continue;
+        };
+        let (number, wanted) = (record_number(reference), sequence(reference));
+        let still_there = groups.iter().any(|(_, _, g)| {
+            g.get(&number).is_some_and(|r| {
+                r.sequence == wanted || (!r.in_use && r.sequence == wanted.wrapping_add(1))
+            })
+        });
+        if still_there {
+            continue;
+        }
+        let mut owners = groups.iter().enumerate().filter(|(_, (_, _, g))| {
+            g.values()
+                .any(|r| r.name.as_ref().is_some_and(|n| n.parent == *parent))
+        });
+        let owner = match (owners.next(), owners.next()) {
+            (Some((i, _)), None) => i,
+            _ if groups.len() <= 1 => 0,
+            _ => continue,
+        };
+        let own = FileName {
+            parent: *parent,
+            namespace: 1,
+            name: name.clone(),
+        };
+        let group = groups.get(owner).map_or(&empty, |(_, _, g)| g);
+        let (path, path_complete) = path_of(group, names, number, &own);
+        if let Some(files) = lost.get_mut(owner) {
+            files.push(RemnantFile {
+                status: Status::MetadataOnly,
+                path,
+                path_complete,
+                size: Some(size),
+                record: number,
+                data: None,
+                times: None,
+                note: NAME_ONLY,
+            });
+        }
+    }
+    lost
+}
+
 /// Quét toàn bộ nguồn hai lượt: tìm volume, rồi gom record còn sót.
 pub fn scan(
     source: &dyn StorageReader,
@@ -594,8 +659,10 @@ pub fn scan(
         }
     }
 
+    let mut lost = lost_files(&merged, &found.names, &found.listed).into_iter();
     let mut filesystems = Vec::new();
     for (shape, record_size, group) in merged {
+        let names_only = lost.next().unwrap_or_default();
         let mut fs = RemnantFs {
             geometry: shape,
             record_size,
@@ -637,9 +704,19 @@ pub fn scan(
                 note,
             });
         }
+        fs.files.extend(names_only);
         if !fs.files.is_empty() {
             filesystems.push(fs);
         }
+    }
+    // Không còn record nào nhưng INDX vẫn kể được tên.
+    let files: Vec<RemnantFile> = lost.flatten().collect();
+    if !files.is_empty() {
+        filesystems.push(RemnantFs {
+            geometry: None,
+            record_size: 1024,
+            files,
+        });
     }
     Ok(RemnantReport {
         unreadable: report.unreadable,

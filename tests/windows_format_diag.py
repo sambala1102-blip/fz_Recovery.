@@ -76,7 +76,7 @@ def main():
 
         # MFT record và INDX của file mẫu.
         names = {n.rsplit('\\', 1)[-1] for n in heads.values()}
-        records, numbers, indx = [], {}, []
+        records, numbers, indx, lost_names = [], {}, [], []
         for at in range(start, len(pre) - 4096, 512):
             magic = pre[at:at + 4]
             if magic == b"FILE" and (at - start) % 1024 == 0:
@@ -84,6 +84,8 @@ def main():
                 if file_name(record) in names:
                     s = state(record, post[at:at + 1024])
                     records.append(s)
+                    if s != "còn nguyên":
+                        lost_names.append(file_name(record))
                     numbers.setdefault(s, []).append(struct.unpack_from("<I", record, 44)[0])
             elif magic == b"INDX":
                 indx.append(state(pre[at:at + 4096], post[at:at + 4096]))
@@ -91,6 +93,20 @@ def main():
         for s, found in sorted(numbers.items()):
             print(f"  {s}: record số {min(found)}..{max(found)}")
         print(f"bản ghi INDX cũ: {tally(indx)}")
+
+        # Tên của file đã mất record còn xuất hiện ở đâu sau format?
+        gone = sorted({r for r in lost_names})[:200]
+        places = {"trong INDX": 0, "nơi khác": 0, "không còn": 0}
+        for name in gone:
+            needle = name.encode("utf-16-le")
+            at, found = post.find(needle), set()
+            while at >= 0 and len(found) < 2:
+                block = at - (at - start) % 4096
+                found.add("trong INDX" if post[block:block + 4] == b"INDX" else "nơi khác")
+                at = post.find(needle, at + 1)
+            for place in found or {"không còn"}:
+                places[place] += 1
+        print(f"tên của {len(gone)} file mất record (lấy mẫu): {places}")
 
 
 main()

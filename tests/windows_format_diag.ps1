@@ -35,12 +35,14 @@ foreach ($c in $cases) {
     $random = [Random]::new(1)
     $lines = [Collections.Generic.List[string]]::new()
     $data = [byte[]]::new(6000)
+    $hashes = @{}
     foreach ($i in 1..$c.Files) {
         $name = "thư mục $($i % 20)\tệp số $i.dat"
         New-Item -ItemType Directory -Force (Split-Path "T:\$name") | Out-Null
         $random.NextBytes($data)
         [IO.File]::WriteAllBytes("T:\$name", $data)
         $lines.Add([Convert]::ToHexString($data, 0, 16) + "`t" + $name)
+        $hashes[$name] = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($data))
     }
     Set-Content $list $lines -Encoding utf8
     Write-VolumeCache -DriveLetter T
@@ -60,7 +62,16 @@ foreach ($c in $cases) {
     & $Fz recover-remnants $vhd --output $out 2>$null | Where-Object { $_ -match "^(fs\d|tổng|volume)" } | Write-Host
     $got = @()
     if (Test-Path $out) { $got = Get-ChildItem $out -Recurse -File -Filter *.dat }
-    Write-Host "fz lấy ra $($got.Count) file"
+    $content = @{}
+    foreach ($f in $got) { $content[(Get-FileHash -LiteralPath $f.FullName).Hash] = $f.FullName }
+    $right = @($hashes.Keys | Where-Object { $content.ContainsKey($hashes[$_]) })
+    $placed = @($right | Where-Object { $content[$hashes[$_]].EndsWith("\$_") })
+    Write-Host "fz ghi ra $($got.Count) file; đúng nội dung $($right.Count)/$($c.Files), đúng cả đường dẫn $($placed.Count)/$($c.Files)"
+    if ($got.Count) { Write-Host "ví dụ đường dẫn: $($got[0].FullName.Substring($out.Length))" }
+    if (Test-Path "$out/fz-report.csv") {
+        $rows = Import-Csv "$out/fz-report.csv"
+        Write-Host "báo cáo: $($rows.Count) dòng, trong đó chỉ còn tên: $(@($rows | Where-Object status -eq 'MetadataOnly').Count)"
+    }
     Remove-Item $vhd, $before
 }
 fsutil behavior set DisableDeleteNotify NTFS 0 | Out-Null

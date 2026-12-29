@@ -11,6 +11,7 @@ pub struct IndexEntry {
     pub reference: u64,
     pub file_name: FileName,
     pub size: u64,
+    pub is_directory: bool,
     /// Tìm thấy trong phần không còn được index sử dụng.
     pub slack: bool,
 }
@@ -44,6 +45,7 @@ fn entry_at(buf: &[u8], at: usize, dir: u64) -> Result<IndexEntry> {
     Ok(IndexEntry {
         reference: u64_at(buf, at)?,
         size: u64_at(key, 0x30)?,
+        is_directory: u32_at(key, 0x38)? & 0x1000_0000 != 0,
         file_name,
         slack: false,
     })

@@ -298,6 +298,7 @@ mod tests {
                 reference,
                 file_name,
                 size: 0,
+                is_directory: false,
                 slack: true,
             },
         )
