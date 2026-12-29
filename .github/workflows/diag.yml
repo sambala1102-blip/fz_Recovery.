@@ -3,7 +3,7 @@ name: Chẩn đoán quick format
 on:
   push:
     branches: [fz-recovery]
-    paths: ["tests/windows_format_diag.*", ".github/workflows/diag.yml"]
+    paths: ["tests/windows_format_diag.*", ".github/workflows/diag.yml", "crates/**"]
 
 permissions:
   contents: read
