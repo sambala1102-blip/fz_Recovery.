@@ -1,0 +1,66 @@
+# Chẩn đoán quick format của Windows trên VHD cố định. Cần quyền quản trị.
+param([string]$Fz = "target/release/fz.exe", [string]$Work = "$env:RUNNER_TEMP/fz-diag")
+$ErrorActionPreference = "Stop"
+$env:PYTHONUTF8 = "1"
+$Fz = (Resolve-Path $Fz).Path
+$Analyze = (Resolve-Path "tests/windows_format_diag.py").Path
+New-Item -ItemType Directory -Force $Work | Out-Null
+
+function DiskPart-Run([string[]]$lines) {
+    $script = Join-Path $Work "diskpart.txt"
+    Set-Content $script $lines -Encoding ascii
+    $out = diskpart /s $script
+    if ($LASTEXITCODE) { throw "diskpart: $out" }
+}
+
+$cases = @(
+    @{ Id = "A"; MB = 512;  Files = 25;   Trim = $true  }
+    @{ Id = "B"; MB = 512;  Files = 25;   Trim = $false }
+    @{ Id = "C"; MB = 512;  Files = 3000; Trim = $false }
+    @{ Id = "D"; MB = 4096; Files = 3000; Trim = $true  }
+    @{ Id = "E"; MB = 4096; Files = 3000; Trim = $false }
+)
+
+fsutil behavior query DisableDeleteNotify
+foreach ($c in $cases) {
+    Write-Host "=== $($c.Id): $($c.MB) MB, $($c.Files) file, TRIM $(if ($c.Trim) {'bật'} else {'tắt'})"
+    fsutil behavior set DisableDeleteNotify NTFS $(if ($c.Trim) {0} else {1}) | Out-Null
+    $vhd = Join-Path $Work "$($c.Id).vhd"
+    $before = Join-Path $Work "$($c.Id)-truoc.vhd"
+    $list = Join-Path $Work "$($c.Id).txt"
+    DiskPart-Run @("create vdisk file=`"$vhd`" maximum=$($c.MB) type=fixed", "attach vdisk",
+        "create partition primary", "format fs=ntfs quick label=FZTEST", "assign letter=T")
+    Start-Sleep 3
+
+    $random = [Random]::new(1)
+    $lines = [Collections.Generic.List[string]]::new()
+    $data = [byte[]]::new(6000)
+    foreach ($i in 1..$c.Files) {
+        $name = "thư mục $($i % 20)\tệp số $i.dat"
+        New-Item -ItemType Directory -Force (Split-Path "T:\$name") | Out-Null
+        $random.NextBytes($data)
+        [IO.File]::WriteAllBytes("T:\$name", $data)
+        $lines.Add([Convert]::ToHexString($data, 0, 16) + "`t" + $name)
+    }
+    Set-Content $list $lines -Encoding utf8
+    Write-VolumeCache -DriveLetter T
+    Start-Sleep 5
+
+    # Chụp image trước khi format.
+    DiskPart-Run @("select vdisk file=`"$vhd`"", "detach vdisk")
+    Copy-Item $vhd $before
+    DiskPart-Run @("select vdisk file=`"$vhd`"", "attach vdisk")
+    Start-Sleep 5
+    Format-Volume -DriveLetter T -FileSystem NTFS -Confirm:$false | Out-Null
+    Start-Sleep 8
+    DiskPart-Run @("select vdisk file=`"$vhd`"", "detach vdisk")
+
+    python $Analyze $before $vhd $list
+    $out = Join-Path $Work "out-$($c.Id)"
+    & $Fz recover-remnants $vhd --output $out 2>$null | Where-Object { $_ -match "^(fs\d|tổng|volume)" } | Write-Host
+    $got = @()
+    if (Test-Path $out) { $got = Get-ChildItem $out -Recurse -File -Filter *.dat }
+    Write-Host "fz lấy ra $($got.Count) file"
+    Remove-Item $vhd, $before
+}
+fsutil behavior set DisableDeleteNotify NTFS 0 | Out-Null

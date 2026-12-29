@@ -1,0 +1,96 @@
+"""So image trước và sau quick format: cái gì còn, cái gì bị xoá trắng, cái gì bị ghi đè.
+
+python windows_format_diag.py truoc.vhd sau.vhd danh-sach.txt
+"""
+import mmap
+import struct
+import sys
+
+
+
+def boot(img, at):
+    s = img[at:at + 512]
+    if s[3:11] != b"NTFS    ":
+        return None
+    cluster = struct.unpack_from("<H", s, 11)[0] * s[13]
+    return {"cluster": cluster, "mft_lcn": struct.unpack_from("<Q", s, 48)[0],
+            "serial": struct.unpack_from("<Q", s, 72)[0]}
+
+
+def file_name(record):
+    """(tên, là thư mục) lấy từ $FILE_NAME dài nhất của một FILE record."""
+    at = struct.unpack_from("<H", record, 20)[0]
+    best = None
+    while at + 24 <= len(record):
+        kind, size = struct.unpack_from("<II", record, at)
+        if kind == 0xFFFFFFFF or size < 24 or at + size > len(record):
+            break
+        if kind == 0x30 and record[at + 8] == 0:
+            value = at + struct.unpack_from("<H", record, at + 20)[0]
+            length = record[value + 64]
+            name = record[value + 66:value + 66 + 2 * length].decode("utf-16-le", "replace")
+            if best is None or len(name) > len(best):
+                best = name
+        at += size
+    return best
+
+
+def state(before, after):
+    if before == after:
+        return "còn nguyên"
+    if not any(after):
+        return "bị xoá trắng"
+    return "bị ghi đè"
+
+
+def tally(states):
+    total = {}
+    for s in states:
+        total[s] = total.get(s, 0) + 1
+    return ", ".join(f"{k}: {v}" for k, v in sorted(total.items())) or "không có"
+
+
+def main():
+    before_path, after_path, list_path = sys.argv[1:4]
+    with open(before_path, "rb") as a, open(after_path, "rb") as b:
+        pre = mmap.mmap(a.fileno(), 0, access=mmap.ACCESS_READ)
+        post = mmap.mmap(b.fileno(), 0, access=mmap.ACCESS_READ)
+        start = next(at for at in range(0, 4 << 20, 512) if boot(pre, at))
+        old, new = boot(pre, start), boot(post, start)
+        cluster = old["cluster"]
+        print(f"phân vùng tại {start}; cluster {cluster}")
+        print(f"MFT cũ tại LCN {old['mft_lcn']}, MFT mới tại LCN {new and new['mft_lcn']}; "
+              f"serial đổi: {bool(new) and old['serial'] != new['serial']}")
+
+        # Nội dung file: mỗi file mẫu bắt đầu bằng 16 byte riêng.
+        heads = {}
+        with open(list_path, encoding="utf-8-sig") as f:
+            for line in f:
+                head, name = line.rstrip("\r\n").split("\t", 1)
+                heads[bytes.fromhex(head)] = name
+        data = []
+        for at in range(start, len(pre) - cluster, cluster):
+            if pre[at:at + 16] in heads:
+                data.append(state(pre[at:at + cluster], post[at:at + cluster]))
+        print(f"cluster đầu của {len(heads)} file mẫu (tìm thấy {len(data)}): {tally(data)}")
+
+        # MFT record và INDX của file mẫu.
+        names = {n.rsplit('\\', 1)[-1] for n in heads.values()}
+        records, numbers, indx = [], {}, []
+        for at in range(start, len(pre) - 4096, 512):
+            magic = pre[at:at + 4]
+            if magic == b"FILE" and (at - start) % 1024 == 0:
+                record = pre[at:at + 1024]
+                if file_name(record) in names:
+                    s = state(record, post[at:at + 1024])
+                    records.append(s)
+                    numbers.setdefault(s, []).append(struct.unpack_from("<I", record, 44)[0])
+            elif magic == b"INDX":
+                indx.append(state(pre[at:at + 4096], post[at:at + 4096]))
+        print(f"MFT record của file mẫu: {tally(records)}")
+        for s, found in sorted(numbers.items()):
+            print(f"  {s}: record số {min(found)}..{max(found)}")
+        print(f"bản ghi INDX cũ: {tally(indx)}")
+
+
+main()

@@ -1,0 +1,28 @@
+name: Chẩn đoán quick format
+
+on:
+  push:
+    branches: [fz-recovery]
+    paths: ["tests/windows_format_diag.*", ".github/workflows/diag.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  diag:
+    runs-on: windows-latest
+    steps:
+      - name: Tải mã
+        working-directory: ${{ runner.temp }}
+        run: |
+          git init -q src
+          cd src
+          git fetch -q --depth=1 "${{ github.server_url }}/${{ github.repository }}" "${{ github.sha }}"
+          if ($LASTEXITCODE) { exit 1 }
+          git checkout -q FETCH_HEAD
+      - name: Build fz.exe
+        working-directory: ${{ runner.temp }}/src
+        run: cargo build --release --locked -p fz-cli
+      - name: Chẩn đoán
+        working-directory: ${{ runner.temp }}/src
+        run: ./tests/windows_format_diag.ps1
