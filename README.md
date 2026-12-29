@@ -34,6 +34,19 @@ Dùng số offset ở dòng "dùng: --offset N":
 
 So kết quả: cột `sha256` trong `fz-report.csv` với cột `Hash` trong `goc.csv`.
 
+## Quick format: được gì, mất gì
+Đo trên VHD do Windows format:
+- Ổ có TRIM (SSD, và VHD theo mặc định): dữ liệu đọc ra toàn số 0, không lấy lại được.
+- Không TRIM (thường là HDD): 256 record đầu của MFT cũ bị xoá, các file còn lại lấy được nội dung,
+  nhưng thư mục tạo sớm mất tên (hiện là `$Orphan\\dir-N`). File đã mất record chỉ còn tên.
+
+Muốn thử giống HDD bằng VHD, chạy với quyền quản trị trước khi format, và bật lại sau khi xong:
+
+    fsutil behavior set DisableDeleteNotify NTFS 1
+    fsutil behavior set DisableDeleteNotify NTFS 0
+
+Lệnh này đổi cài đặt của cả máy. Để thấy kết quả, chép hơn vài trăm file trước khi format.
+
 ## Khi có lỗi
 - File ghi dở mang đuôi `.fz-incomplete`; chương trình thoát mã 1.
 - Sector không đọc được khi quét được báo bằng cảnh báo trên màn hình.
