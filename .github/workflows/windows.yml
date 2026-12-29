@@ -43,3 +43,10 @@ jobs:
       - name: Unit test trên Windows
         working-directory: ${{ runner.temp }}/src
         run: cargo test --workspace --locked
+      - name: Kịch bản trên NTFS thật của Windows
+        working-directory: ${{ runner.temp }}/src
+        run: ./tests/windows_scenarios.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ket-qua-windows
+          path: ${{ runner.temp }}/fz-scenarios/**/*.md
