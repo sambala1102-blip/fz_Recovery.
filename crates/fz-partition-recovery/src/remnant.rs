@@ -13,7 +13,7 @@ use fz_ntfs::name::{self, record_number, sequence, FileName, NAMESPACE_DOS};
 use fz_ntfs::record::{self, Body, ATTR_DATA, ATTR_FILE_NAME, ATTR_INDEX_ALLOCATION};
 use fz_ntfs::runs::{self, Run};
 use fz_ntfs::volume::{Data, Volume};
-use fz_storage::StorageReader;
+use fz_storage::{read_lossy, StorageReader};
 
 use crate::{Candidate, Level};
 
@@ -68,6 +68,8 @@ impl RemnantFs {
 }
 
 pub struct RemnantReport {
+    /// Số byte không đọc được khi quét.
+    pub unreadable: u64,
     /// Offset các volume còn mở được bình thường; record của chúng không nằm trong kết quả.
     pub current_volumes: Vec<u64>,
     pub filesystems: Vec<RemnantFs>,
@@ -277,7 +279,9 @@ fn sweep(
         let Some(part) = chunk.get_mut(..len) else {
             break;
         };
-        if source.read_exact_at(offset, part).is_ok() {
+        // Số byte hỏng đã được đếm ở lượt quét phân vùng.
+        read_lossy(source, offset, part);
+        {
             for (i, s) in part.as_chunks::<STEP>().0.iter().enumerate() {
                 let is_file = s.starts_with(b"FILE");
                 if !is_file && !s.starts_with(b"INDX") {
@@ -638,6 +642,7 @@ pub fn scan(
         }
     }
     Ok(RemnantReport {
+        unreadable: report.unreadable,
         current_volumes: current.iter().map(|c| c.start).collect(),
         filesystems,
     })

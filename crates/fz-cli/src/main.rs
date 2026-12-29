@@ -1,5 +1,6 @@
 use std::path::Path;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use fz_carving::Options;
 use fz_core::{Error, Result, Status, Times};
@@ -24,6 +25,9 @@ const USAGE: &str = "cách dùng:
   fz scan-deleted <image> [--offset N]
   fz recover-deleted <image> --output <thư mục> [--offset N]
 (các lệnh scan/recover nhận thêm --boot-at N: đọc boot sector từ bản backup)";
+
+/// Số mục không ghi được; khác 0 thì chương trình phải báo thất bại.
+static FAILED: AtomicU64 = AtomicU64::new(0);
 
 fn main() -> ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
@@ -63,7 +67,13 @@ fn main() -> ExitCode {
         _ => return usage(),
     };
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(()) => match FAILED.load(Ordering::Relaxed) {
+            0 => ExitCode::SUCCESS,
+            n => {
+                eprintln!("fz: {n} lỗi ghi, kết quả KHÔNG đầy đủ (xem fz-report.csv)");
+                ExitCode::FAILURE
+            }
+        },
         Err(e) => {
             eprintln!("fz: {e}");
             ExitCode::FAILURE
@@ -130,6 +140,7 @@ fn remnants(path: &str, output: Option<&Path>) -> Result<()> {
         eprint!("\rđã quét {}/{} MiB", done >> 20, total >> 20);
     })?;
     eprintln!();
+    warn_unreadable(report.unreadable);
     for start in &report.current_volumes {
         println!("volume đang mở được tại offset {start}: dùng scan-volume / scan-deleted");
     }
@@ -163,7 +174,7 @@ fn remnants(path: &str, output: Option<&Path>) -> Result<()> {
                 };
                 // Mỗi filesystem một thư mục riêng, không trộn.
                 let out = out.join(format!("fs{i}"));
-                fz_recovery::write_mapped(volume, data, f.status, &f.path, &out)
+                fz_recovery::write_mapped(volume, data, f.status, &f.path, f.times, &out)
             });
         }
     }
@@ -188,7 +199,7 @@ fn carve(path: &str, at: Location, free_only: bool, output: Option<&Path>) -> Re
     }
     let mut report = report_in(output)?;
     let mut count = 0u64;
-    fz_carving::carve(&source, &options, &mut |found| {
+    let unreadable = fz_carving::carve(&source, &options, &mut |found| {
         count = count.saturating_add(1);
         let name = format!("{:012}.{}", found.offset, found.extension);
         println!(
@@ -212,8 +223,15 @@ fn carve(path: &str, at: Location, free_only: bool, output: Option<&Path>) -> Re
             },
         );
     });
+    warn_unreadable(unreadable);
     println!("tổng: {count} ứng viên");
     Ok(())
+}
+
+fn warn_unreadable(bytes: u64) {
+    if bytes > 0 {
+        eprintln!("cảnh báo: {bytes} byte của nguồn không đọc được, kết quả có thể thiếu");
+    }
 }
 
 /// Các khoảng byte đang được volume cấp phát, đã gộp.
@@ -237,6 +255,7 @@ fn partitions(path: &str) -> Result<()> {
         eprint!("\rđã quét {}/{} MiB", done >> 20, total >> 20);
     })?;
     eprintln!();
+    warn_unreadable(report.unreadable);
     println!("Bảng phân vùng hiện tại:");
     for p in &report.table {
         println!(
@@ -289,11 +308,13 @@ fn record(
     let (written, note) = match write() {
         Ok(w) => (w, note.to_string()),
         Err(e) => {
+            FAILED.fetch_add(1, Ordering::Relaxed);
             eprintln!("fz: không ghi được {path}: {e}");
             (None, format!("{note}; lỗi ghi: {e}"))
         }
     };
     if let Err(e) = report.add(status, path, written.as_ref(), stamp.0, stamp.1, &note) {
+        FAILED.fetch_add(1, Ordering::Relaxed);
         eprintln!("fz: không ghi được báo cáo: {e}");
     }
 }

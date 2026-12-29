@@ -9,7 +9,7 @@ use fz_core::Result;
 use fz_ntfs::boot::BootSector;
 use fz_ntfs::record::{self, Body, ATTR_FILE_NAME};
 use fz_partition::Partition;
-use fz_storage::StorageReader;
+use fz_storage::{read_lossy, StorageReader};
 
 const CHUNK: usize = 1 << 20;
 const STEP: usize = 512;
@@ -84,6 +84,8 @@ impl Candidate {
 pub struct Report {
     pub table: Vec<Partition>,
     pub candidates: Vec<Candidate>,
+    /// Số byte không đọc được khi quét.
+    pub unreadable: u64,
 }
 
 /// Record 0 tại `lcn` có đúng là $MFT không.
@@ -144,6 +146,7 @@ pub fn scan(source: &dyn StorageReader, progress: &mut dyn FnMut(u64, u64)) -> R
     let mut buf = vec![0u8; CHUNK];
     let mut offset = 0u64;
     let mut hits = 0usize;
+    let mut unreadable = 0u64;
     while offset < total {
         let len = usize::try_from(total.saturating_sub(offset))
             .unwrap_or(CHUNK)
@@ -151,8 +154,9 @@ pub fn scan(source: &dyn StorageReader, progress: &mut dyn FnMut(u64, u64)) -> R
         let Some(chunk) = buf.get_mut(..len) else {
             break;
         };
-        // Vùng lỗi đọc được bỏ qua, không dừng cả lần quét.
-        if source.read_exact_at(offset, chunk).is_ok() {
+        // Sector lỗi được điền 0 và đếm lại, không dừng cả lần quét.
+        unreadable = unreadable.saturating_add(read_lossy(source, offset, chunk));
+        {
             for (i, s) in chunk.as_chunks::<STEP>().0.iter().enumerate() {
                 if s.get(3..11) != Some(b"NTFS    ".as_slice()) || hits >= MAX_HITS {
                     continue;
@@ -200,5 +204,9 @@ pub fn scan(source: &dyn StorageReader, progress: &mut dyn FnMut(u64, u64)) -> R
             .any(|&(s, e)| s <= c.start && end <= e && (s, e) != (c.start, end));
     }
     candidates.sort_by_key(|c| (c.level(), c.start));
-    Ok(Report { table, candidates })
+    Ok(Report {
+        table,
+        candidates,
+        unreadable,
+    })
 }

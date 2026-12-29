@@ -12,7 +12,7 @@ mod zip;
 use std::io::Write;
 
 use fz_core::{Error, Result};
-use fz_storage::StorageReader;
+use fz_storage::{read_lossy, StorageReader};
 pub use window::Window;
 
 /// Mức bằng chứng về tính toàn vẹn.
@@ -114,7 +114,9 @@ fn identify(window: &mut Window, options: &Options, head: &[u8]) -> Option<Found
 }
 
 /// Quét các biên 512 byte; gọi `found` cho mỗi ứng viên.
-pub fn carve(source: &dyn StorageReader, options: &Options, found: &mut dyn FnMut(Carved)) {
+/// Trả về số byte không đọc được.
+pub fn carve(source: &dyn StorageReader, options: &Options, found: &mut dyn FnMut(Carved)) -> u64 {
+    let mut unreadable = 0u64;
     let total = source.len();
     let mut chunk = vec![0u8; CHUNK];
     let mut offset = 0u64;
@@ -127,7 +129,8 @@ pub fn carve(source: &dyn StorageReader, options: &Options, found: &mut dyn FnMu
         let Some(part) = chunk.get_mut(..len) else {
             break;
         };
-        if source.read_exact_at(offset, part).is_ok() {
+        unreadable = unreadable.saturating_add(read_lossy(source, offset, part));
+        {
             for (i, head) in part.chunks(STEP).enumerate() {
                 let at = offset.saturating_add(i.saturating_mul(STEP) as u64);
                 let next = options.skip.partition_point(|&(_, end)| end <= at);
@@ -151,4 +154,5 @@ pub fn carve(source: &dyn StorageReader, options: &Options, found: &mut dyn FnMu
         }
         offset = offset.saturating_add(len as u64);
     }
+    unreadable
 }

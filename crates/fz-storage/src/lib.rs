@@ -42,6 +42,31 @@ pub trait StorageReader {
     }
 }
 
+/// Đọc càng nhiều càng tốt: vùng lỗi được thu nhỏ dần (4096 rồi 512 byte) và điền 0.
+/// Trả về số byte không đọc được, để nơi gọi báo cho người dùng thay vì bỏ qua im lặng.
+pub fn read_lossy(source: &dyn StorageReader, offset: u64, buf: &mut [u8]) -> u64 {
+    if source.read_exact_at(offset, buf).is_ok() {
+        return 0;
+    }
+    let mut lost = 0u64;
+    let mut at = offset;
+    for block in buf.chunks_mut(4096) {
+        let size = block.len() as u64;
+        if source.read_exact_at(at, block).is_err() {
+            let mut sector_at = at;
+            for sector in block.chunks_mut(512) {
+                if source.read_exact_at(sector_at, sector).is_err() {
+                    sector.fill(0);
+                    lost = lost.saturating_add(sector.len() as u64);
+                }
+                sector_at = sector_at.saturating_add(sector.len() as u64);
+            }
+        }
+        at = at.saturating_add(size);
+    }
+    lost
+}
+
 /// File image raw (.img, .dd). Thiết bị vật lý chưa được hỗ trợ.
 pub struct ImageReader {
     file: File,
@@ -97,6 +122,31 @@ mod tests {
         assert!(r.read_exact_at(3, &mut buf).is_err());
         assert!(r.read_exact_at(u64::MAX, &mut buf).is_err());
         std::fs::remove_file(path).unwrap();
+    }
+
+    /// Nguồn 64 KiB có một sector hỏng.
+    struct OneBadSector;
+
+    impl StorageReader for OneBadSector {
+        fn len(&self) -> u64 {
+            65536
+        }
+
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+            if offset < 8704 && offset.saturating_add(buf.len() as u64) > 8192 {
+                return Err(Error::Invalid("sector hỏng"));
+            }
+            buf.fill(7);
+            Ok(buf.len())
+        }
+    }
+
+    #[test]
+    fn bad_sector_loses_only_itself() {
+        let mut buf = vec![0u8; 65536];
+        assert_eq!(read_lossy(&OneBadSector, 0, &mut buf), 512);
+        assert_eq!(buf.iter().filter(|&&b| b == 0).count(), 512);
+        assert_eq!((buf[8191], buf[8192], buf[8704]), (7, 0, 7));
     }
 
     #[test]

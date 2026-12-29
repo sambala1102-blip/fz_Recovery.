@@ -34,8 +34,10 @@ Dùng số offset ở dòng "dùng: --offset N":
 
 So kết quả: cột `sha256` trong `fz-report.csv` với cột `Hash` trong `goc.csv`.
 
-## Lỗi đã biết (chưa sửa)
-- Ghi file thất bại vẫn thoát mã 0: xem cảnh báo trên màn hình.
-- Lỗi đọc giữa chừng để lại file cụt trong thư mục kết quả.
-- Không chặn ghi kết quả lên ổ nguồn: luôn chọn `--output` ở ổ khác.
-- `recover-remnants` không giữ thời gian file.
+## Khi có lỗi
+- File ghi dở mang đuôi `.fz-incomplete`; chương trình thoát mã 1.
+- Sector không đọc được khi quét được báo bằng cảnh báo trên màn hình.
+
+## Giới hạn đã biết
+- Chưa kiểm tra `--output` có nằm trên ổ nguồn hay không: luôn chọn ổ khác,
+  và **Detach VHD** trước khi chạy.

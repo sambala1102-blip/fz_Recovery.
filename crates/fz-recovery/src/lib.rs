@@ -38,6 +38,7 @@ fn safe_name(part: &str) -> String {
             c => c,
         })
         .collect();
+    name = shorten(&name);
     // Windows bỏ dấu chấm/khoảng trắng cuối và giữ riêng tên thiết bị.
     if name.ends_with(['.', ' ']) {
         name.push('_');
@@ -51,6 +52,45 @@ fn safe_name(part: &str) -> String {
         name.insert(0, '_');
     }
     name
+}
+
+/// Chừa chỗ cho tiền tố "~n " và hậu tố ".fz-incomplete" trong giới hạn 255.
+const MAX_NAME: usize = 235;
+
+/// Độ dài theo đơn vị mà hệ thống đích giới hạn: UTF-16 trên Windows, byte ở nơi khác.
+fn name_units(c: char) -> usize {
+    if cfg!(windows) {
+        c.len_utf16()
+    } else {
+        c.len_utf8()
+    }
+}
+
+/// Cắt tên quá dài, giữ lại phần mở rộng.
+fn shorten(name: &str) -> String {
+    let units = |s: &str| s.chars().map(name_units).sum::<usize>();
+    if units(name) <= MAX_NAME {
+        return name.to_string();
+    }
+    let ext = name
+        .rfind('.')
+        .and_then(|at| name.get(at..))
+        .filter(|e| units(e) <= 32)
+        .unwrap_or("");
+    let stem = name.strip_suffix(ext).unwrap_or(name);
+    let mut room = MAX_NAME.saturating_sub(units(ext));
+    let mut short: String = stem
+        .chars()
+        .take_while(|&c| match room.checked_sub(name_units(c)) {
+            Some(left) => {
+                room = left;
+                true
+            }
+            None => false,
+        })
+        .collect();
+    short.push_str(ext);
+    short
 }
 
 /// Tạo file mới; nếu trùng tên thì thêm "~n" vào trước.
@@ -127,13 +167,34 @@ pub fn write_new(
         hash: Sha256::new(),
         size: 0,
     };
-    fill(&mut out)?;
-    out.flush()?;
+    let filled = fill(&mut out).and_then(|()| Ok(out.flush()?));
+    if let Err(e) = filled {
+        // Giữ lại phần đã đọc được, nhưng không để nó trông như một file khôi phục xong.
+        drop(out.inner);
+        mark_incomplete(&path);
+        return Err(e);
+    }
     Ok(Written {
         path,
         size: out.size,
         sha256: out.hash.finish_hex(),
     })
+}
+
+fn mark_incomplete(path: &Path) {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    let target = (0..1000u32)
+        .map(|n| match n {
+            0 => path.with_file_name(format!("{name}.fz-incomplete")),
+            _ => path.with_file_name(format!("~{n} {name}.fz-incomplete")),
+        })
+        .find(|p| !p.exists());
+    // Không đổi tên được thì xoá file dở do chính lần chạy này tạo ra.
+    if target.is_none_or(|t| fs::rename(path, t).is_err()) {
+        let _ = fs::remove_file(path);
+    }
 }
 
 fn system_time(filetime: u64) -> Option<SystemTime> {
@@ -243,12 +304,17 @@ pub fn write_mapped(
     data: &Data,
     status: Status,
     path: &str,
+    times: Option<Times>,
     out: &Path,
 ) -> Result<Option<Written>> {
     let Some(bucket) = bucket(status) else {
         return Ok(None);
     };
-    write_data(volume, data, &out.join(bucket), path).map(Some)
+    let written = write_data(volume, data, &out.join(bucket), path)?;
+    if let Some(times) = times {
+        restore_times(&written.path, times);
+    }
+    Ok(Some(written))
 }
 
 fn write_data(volume: &Volume, data: &Data, root: &Path, path: &str) -> Result<Written> {
@@ -258,6 +324,32 @@ fn write_data(volume: &Volume, data: &Data, root: &Path, path: &str) -> Result<W
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_names_are_shortened_and_keep_extension() {
+        let long = format!("{}.txt", "ệ".repeat(300));
+        let name = &safe_components(&long)[0];
+        assert!(name.ends_with(".txt"));
+        assert!(name.chars().map(name_units).sum::<usize>() <= MAX_NAME);
+        let dir = std::env::temp_dir().join(format!("fz-long-{}", std::process::id()));
+        let first = write_new(&dir, &long, |w| Ok(w.write_all(b"a")?)).unwrap();
+        let second = write_new(&dir, &long, |w| Ok(w.write_all(b"b")?)).unwrap();
+        assert_ne!(first.path, second.path);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_write_is_not_left_under_its_real_name() {
+        let dir = std::env::temp_dir().join(format!("fz-partial-{}", std::process::id()));
+        let result = write_new(&dir, "a.bin", |w| {
+            w.write_all(b"half")?;
+            Err(Error::Invalid("lỗi đọc nguồn"))
+        });
+        assert!(result.is_err());
+        assert!(!dir.join("a.bin").exists());
+        assert_eq!(fs::read(dir.join("a.bin.fz-incomplete")).unwrap(), b"half");
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn cannot_escape_output_directory() {
