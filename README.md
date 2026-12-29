@@ -38,7 +38,9 @@ So kết quả: cột `sha256` trong `fz-report.csv` với cột `Hash` trong `g
 Đo trên VHD do Windows format:
 - Ổ có TRIM (SSD, và VHD theo mặc định): dữ liệu đọc ra toàn số 0, không lấy lại được.
 - Không TRIM (thường là HDD): 256 record đầu của MFT cũ bị xoá, các file còn lại lấy được nội dung,
-  nhưng thư mục tạo sớm mất tên (hiện là `$Orphan\\dir-N`). File đã mất record chỉ còn tên.
+  File đã mất record chỉ còn tên.
+- Tên thư mục cấp gốc mất hẳn (hiện là `$Orphan\\dir-N`, đổi tên lại bằng tay). Trong phép đo
+  cây ba tầng, thư mục con vẫn giữ đúng tên. `$LogFile` bị Windows ghi đè nên không dùng được.
 
 Muốn thử giống HDD bằng VHD, chạy với quyền quản trị trước khi format, và bật lại sau khi xong:
 
