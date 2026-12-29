@@ -34,6 +34,27 @@ Dùng số offset ở dòng "dùng: --offset N":
 
 So kết quả: cột `sha256` trong `fz-report.csv` với cột `Hash` trong `goc.csv`.
 
+## Kiểm tra đọc ổ đĩa vật lý (fz-storage-test.exe)
+
+Giai đoạn 1: chỉ kiểm tra tầng đọc thiết bị. `fz.exe` chưa đọc ổ thật.
+
+1. Tải `fz-windows-x64` từ tab Actions, giải nén vào một ổ **không phải** ổ sẽ test.
+2. Chuột phải `fz-storage-test.exe`, chọn **Run as administrator**.
+3. Chọn số trong menu, rồi chọn đĩa theo số. Gõ `c` để xác nhận. Ctrl+C dừng bài đang chạy.
+
+Chương trình chỉ mở đĩa với quyền đọc. Nó từ chối đĩa hệ thống và đĩa không nhận dạng chắc chắn được.
+Báo cáo nằm trong `fz-reports` cạnh file exe; nếu thư mục đó ở trên đĩa đang test thì chương trình hỏi thư mục khác.
+Windows vẫn có thể tự ghi lên đĩa đang Online. Muốn mã băm giữ nguyên giữa hai lần đo, hãy tự đặt đĩa
+Offline trước (Disk Management, hoặc `diskpart`: `select disk N`, `offline disk`). USB Flash thường không cho đặt Offline.
+
+Thứ tự nên chạy cho mỗi thiết bị: 1, 2, 3, 4, 5, 6, rồi 8 hai lần (hai mã băm phải giống nhau), sau cùng 7.
+
+Mục 9 so file image với đĩa. Với VHD: tạo VHD **cố định**, chép file VHD ra bản thứ hai khi đã gỡ,
+gắn lại bản gốc ở chế độ chỉ đọc (`attach vdisk readonly`), rồi so bản chép với đĩa VHD.
+
+Đã kiểm chứng: VHD 256 MB trên máy Windows của GitHub. **Chưa xác minh:** SATA, NVMe, USB Flash,
+hộp USB-SATA, đĩa sector 4096 thật, rút thiết bị thật khi đang đọc.
+
 ## Quick format: được gì, mất gì
 Đo trên VHD do Windows format:
 - Ổ có TRIM (SSD, và VHD theo mặc định): dữ liệu đọc ra toàn số 0, không lấy lại được.
