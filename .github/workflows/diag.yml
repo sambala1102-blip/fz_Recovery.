@@ -5,12 +5,17 @@ on:
     branches: [fz-recovery]
     paths: ["tests/windows_format_diag.*", ".github/workflows/diag.yml", "crates/**"]
 
+concurrency:
+  group: diag
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
 jobs:
   diag:
     runs-on: windows-latest
+    timeout-minutes: 30
     steps:
       - name: Tải mã
         working-directory: ${{ runner.temp }}

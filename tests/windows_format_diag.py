@@ -3,6 +3,7 @@
 python windows_format_diag.py truoc.vhd sau.vhd danh-sach.txt
 """
 import mmap
+import os
 import struct
 import sys
 
@@ -97,14 +98,21 @@ def main():
         # Tên của file đã mất record còn xuất hiện ở đâu sau format?
         gone = sorted({r for r in lost_names})[:200]
         places = {"trong INDX": 0, "nơi khác": 0, "không còn": 0}
-        for name in gone:
-            needle = name.encode("utf-16-le")
-            at, found = post.find(needle), set()
-            while at >= 0 and len(found) < 2:
-                block = at - (at - start) % 4096
-                found.add("trong INDX" if post[block:block + 4] == b"INDX" else "nơi khác")
-                at = post.find(needle, at + 1)
-            for place in found or {"không còn"}:
+        # Một lượt quét theo phần đầu chung của các tên, thay vì mỗi tên một lượt.
+        needles = {n.encode("utf-16-le") for n in gone}
+        common = os.path.commonprefix(sorted(needles))
+        sizes = sorted({len(n) for n in needles})
+        found = {}
+        at = post.find(common) if needles else -1
+        while at >= 0:
+            for size in sizes:
+                if post[at:at + size] in needles:
+                    block = at - (at - start) % 4096
+                    place = "trong INDX" if post[block:block + 4] == b"INDX" else "nơi khác"
+                    found.setdefault(post[at:at + size], set()).add(place)
+            at = post.find(common, at + 2)
+        for name in needles:
+            for place in found.get(name, {"không còn"}):
                 places[place] += 1
         print(f"tên của {len(gone)} file mất record (lấy mẫu): {places}")
 
