@@ -184,12 +184,20 @@ def analyze(before, after, listing, outdir, carved):
         deleted = {n.rsplit("\\", 1)[1]: sha for n, sha in json.load(f).items()}
     truth = {**deleted, **{n: v["sha"] for n, v in files.items()}}
     right = wrong = old = 0
+    owner = {sha: n for n, sha in truth.items()}
     for folder, _, names in os.walk(outdir):
         if "unverified_content" not in folder:
             continue
         for n in names:
             with open(os.path.join(folder, n), "rb") as f:
-                ok = truth.get(n) == hashlib.sha256(f.read()).hexdigest()
+                data = f.read()
+            sha = hashlib.sha256(data).hexdigest()
+            ok = truth.get(n) == sha
+            if not ok:
+                real = owner.get(sha)
+                print(f"SAI: tên '{n}' ({'đã xoá trước format' if n in deleted else 'còn lúc format'}), "
+                      f"{len(data)} byte; nội dung thật là của {real!r}"
+                      + (f" ({'đã xoá' if real in deleted else 'còn'})" if real else ""))
             right += ok
             wrong += not ok
             old += ok and n in deleted
