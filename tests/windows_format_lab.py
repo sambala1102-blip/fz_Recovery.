@@ -77,13 +77,18 @@ def make(drive, listing):
     for i in range(3000):
         add(i)
     # Gây phân mảnh giống dùng thật: xoá rải rác rồi chép thêm.
+    # File xoá trước format cũng có thể được cứu: giữ mã băm để đối chiếu.
+    deleted = {}
     for name in list(files)[::9]:
+        deleted[name] = files[name]["sha"]
         os.remove(os.path.join(drive, *name.split("\\")))
         del files[name]
     for i in range(3000, 3300):
         add(i)
     with open(listing, "w", encoding="utf-8") as f:
         json.dump(files, f, ensure_ascii=False)
+    with open(listing + ".deleted", "w", encoding="utf-8") as f:
+        json.dump(deleted, f, ensure_ascii=False)
     print(f"tạo {len(files)} file trong {len(ROOTS)} thư mục gốc")
 
 
@@ -174,6 +179,22 @@ def analyze(before, after, listing, outdir, carved):
             with open(os.path.join(folder, n), "rb") as f:
                 got.add(hashlib.sha256(f.read()).hexdigest())
     lost = {n: v for n, v in files.items() if v["sha"] not in got}
+    # Độ chính xác của phần ghép theo kích thước: so từng file với bản gốc cùng tên.
+    with open(listing + ".deleted", encoding="utf-8") as f:
+        deleted = {n.rsplit("\\", 1)[1]: sha for n, sha in json.load(f).items()}
+    truth = {**deleted, **{n: v["sha"] for n, v in files.items()}}
+    right = wrong = old = 0
+    for folder, _, names in os.walk(outdir):
+        if "unverified_content" not in folder:
+            continue
+        for n in names:
+            with open(os.path.join(folder, n), "rb") as f:
+                ok = truth.get(n) == hashlib.sha256(f.read()).hexdigest()
+            right += ok
+            wrong += not ok
+            old += ok and n in deleted
+    print(f"ghép theo kích thước và loại: đúng {right} (trong đó {old} file đã xoá "
+          f"trước format), sai {wrong}")
     known = {n: v for n, v in files.items() if "number" in v}
     print(f"cluster {cluster}; file {len(files)}, tìm thấy record trước format {len(known)}")
     print(f"fz lấy lại đúng nội dung {len(files) - len(lost)}; CHƯA lấy được {len(lost)}")

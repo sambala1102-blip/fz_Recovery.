@@ -32,6 +32,9 @@ Dùng số offset ở dòng "dùng: --offset N":
     .\fz.exe recover-remnants C:\fz-test\test.vhd --output C:\fz-test\ra-format
     .\fz.exe carve C:\fz-test\test.vhd --output C:\fz-test\ra-carve
 
+Sau quick format, file mất record chỉ còn tên được ghép nội dung theo đúng kích thước và loại (chỉ khi cả hai phía
+đều duy nhất). Chúng nằm trong thư mục `unverified_content`, trạng thái `Unverified`: hãy mở kiểm tra từng file.
+
 So kết quả: cột `sha256` trong `fz-report.csv` với cột `Hash` trong `goc.csv`.
 
 ## Kiểm tra đọc ổ đĩa vật lý (fz-storage-test.exe)

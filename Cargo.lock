@@ -64,6 +64,7 @@ dependencies = [
 name = "fz-partition-recovery"
 version = "0.1.0"
 dependencies = [
+ "fz-carving",
  "fz-core",
  "fz-metadata-recovery",
  "fz-ntfs",

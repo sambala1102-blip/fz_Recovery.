@@ -42,6 +42,8 @@ pub struct RemnantFile {
     pub size: Option<u64>,
     pub record: u64,
     pub data: Option<Data>,
+    /// Nội dung ghép theo kích thước và loại khi record đã mất (xem `content`).
+    pub carved: Option<fz_carving::Content>,
     pub times: Option<Times>,
     pub note: &'static str,
 }
@@ -669,6 +671,7 @@ fn lost_files(
                 size: Some(size),
                 record: number,
                 data: None,
+                carved: None,
                 times: None,
                 note: NAME_ONLY,
             });
@@ -757,6 +760,7 @@ pub fn scan(
                 size: data.as_ref().map(Data::size),
                 record: number,
                 data: data.filter(|_| status != Status::MetadataOnly),
+                carved: None,
                 times: raw.times,
                 note,
             });

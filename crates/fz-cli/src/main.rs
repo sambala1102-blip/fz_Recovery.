@@ -153,13 +153,17 @@ struct Location {
 
 fn remnants(path: &str, output: Option<&Path>) -> Result<()> {
     let source = open_source(path)?;
-    let report = fz_partition_recovery::remnant::scan(&source, &mut |done, total| {
+    let mut report = fz_partition_recovery::remnant::scan(&source, &mut |done, total| {
         eprint!("\rđã quét {}/{} MiB", done >> 20, total >> 20);
     })?;
     eprintln!();
     warn_unreadable(report.unreadable);
     for start in &report.current_volumes {
         println!("volume đang mở được tại offset {start}: dùng scan-volume / scan-deleted");
+    }
+    let matched = fz_partition_recovery::content::match_names(&source, &mut report.filesystems);
+    if matched > 0 {
+        eprintln!("ghép thêm {matched} file theo kích thước và loại (Unverified)");
     }
     let mut csv = report_in(output)?;
     for (i, fs) in report.filesystems.iter().enumerate() {
@@ -186,11 +190,22 @@ fn remnants(path: &str, output: Option<&Path>) -> Result<()> {
                 f.note
             );
             record(&mut csv, f.status, &f.path, f.note, (f.times, None), || {
-                let (Some(out), Some(volume), Some(data)) = (output, &volume, &f.data) else {
-                    return Ok(None);
-                };
+                let Some(out) = output else { return Ok(None) };
                 // Mỗi filesystem một thư mục riêng, không trộn.
                 let out = out.join(format!("fs{i}"));
+                if let Some(content) = &f.carved {
+                    // Thư mục riêng: không để lẫn với file có metadata.
+                    let dir = out.join("unverified_content");
+                    let written =
+                        fz_recovery::write_new(&dir, &f.path, |w| content.write_to(&source, w))?;
+                    if let Some(times) = f.times {
+                        fz_recovery::restore_times(&written.path, times);
+                    }
+                    return Ok(Some(written));
+                }
+                let (Some(volume), Some(data)) = (&volume, &f.data) else {
+                    return Ok(None);
+                };
                 fz_recovery::write_mapped(volume, data, f.status, &f.path, f.times, &out)
             });
         }
@@ -201,7 +216,7 @@ fn remnants(path: &str, output: Option<&Path>) -> Result<()> {
         .filesystems
         .iter()
         .flat_map(|f| &f.files)
-        .filter(|f| f.data.is_some())
+        .filter(|f| f.data.is_some() || f.carved.is_some())
         .count();
     if readable < total || total == 0 {
         eprintln!(
