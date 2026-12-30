@@ -52,7 +52,12 @@ Write-Host "=== đĩa VHD $n, đĩa hệ thống $sys"
 $text = Menu @("1", "2", "$n")
 Check "liệt kê thấy đĩa VHD và đĩa hệ thống được đánh dấu" ($text -match "Disk $n " -and $text -match "Disk $sys [^\n]*HỆ THỐNG")
 $text = Menu @("3", "$sys")
-Check "từ chối đĩa hệ thống" ($text -match "TỪ CHỐI: đây là đĩa hệ thống" -and $text -notmatch "Kết quả:")
+Check "đĩa hệ thống không mở nếu chưa xác nhận riêng" ($text -match "CẢNH BÁO: đây là đĩa hệ thống" -and $text -notmatch "Kết quả:")
+$text = Menu @("3", "$sys", "HETHONG", "c", "4", "$sys", "HETHONG", "", "c")
+Check "đĩa hệ thống đọc được sau khi xác nhận" (([regex]::Matches($text, "Kết quả: PASS")).Count -eq 2)
+# Quét thử volume Windows đang chạy (không lưu file).
+$text = Menu @("11", "$sys", "HETHONG", "2", "c", "")
+Check "mục 11 đọc được đĩa hệ thống" ($text -match "Tìm thấy \d+ mục|Chọn volume")
 $text = Menu @("3", "$n", "c", "4", "$n", "", "c", "5", "$n", "c", "6", "$n", "", "c",
     "7", "$n", "c", "8", "$n", "c", "9", "$n", $copy, "c")
 Check "7 bài kiểm tra đều PASS" ((([regex]::Matches($text, "Kết quả: PASS")).Count -eq 7) -and $text -notmatch "Kết quả: FAIL")

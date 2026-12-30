@@ -42,7 +42,8 @@ Mục 1–10 kiểm tra tầng đọc thiết bị. Mục 11 tìm và phục h�
 2. Chuột phải `fz-storage-test.exe`, chọn **Run as administrator**.
 3. Chọn số trong menu, rồi chọn đĩa theo số. Gõ `c` để xác nhận. Ctrl+C dừng bài đang chạy.
 
-Chương trình chỉ mở đĩa với quyền đọc. Nó từ chối đĩa hệ thống và đĩa không nhận dạng chắc chắn được.
+Chương trình chỉ mở đĩa với quyền đọc. Nó từ chối đĩa không nhận dạng chắc chắn được.
+Đĩa hệ thống chỉ mở sau khi bạn gõ `HETHONG`. Ổ Windows bật BitLocker thì chưa đọc được.
 Báo cáo nằm trong `fz-reports` cạnh file exe; nếu thư mục đó ở trên đĩa đang test thì chương trình hỏi thư mục khác.
 Windows vẫn có thể tự ghi lên đĩa đang Online. Muốn mã băm giữ nguyên giữa hai lần đo, hãy tự đặt đĩa
 Offline trước (Disk Management, hoặc `diskpart`: `select disk N`, `offline disk`). USB Flash thường không cho đặt Offline.

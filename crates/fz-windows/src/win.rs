@@ -223,14 +223,14 @@ impl Host for WindowsHost {
         Ok(drives)
     }
 
-    fn open(&self, expected: &DriveInfo) -> Result<Box<dyn Device>, String> {
+    fn open(&self, expected: &DriveInfo, allow_system: bool) -> Result<Box<dyn Device>, String> {
         // Kiểm tra lại từ đầu: số PhysicalDrive có thể đã trỏ sang thiết bị khác.
         let current = self
             .drives()?
             .into_iter()
             .find(|d| d.number == expected.number)
             .ok_or("thiết bị không còn")?;
-        if let Some(reason) = current.refusal() {
+        if let Some(reason) = current.refusal(allow_system) {
             return Err(format!("từ chối: {reason}"));
         }
         if !current.same_device(expected) {

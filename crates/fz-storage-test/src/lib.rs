@@ -246,6 +246,31 @@ impl<'a, R: BufRead, W: Write> App<'a, R, W> {
         Ok(found)
     }
 
+    /// `None`: không mở. `Some(true)`: đĩa hệ thống, người dùng đã xác nhận riêng.
+    pub(crate) fn gate(&mut self, drive: &DriveInfo) -> io::Result<Option<bool>> {
+        if let Some(reason) = drive.refusal(true) {
+            writeln!(self.out, "TỪ CHỐI: {reason}.")?;
+            return Ok(None);
+        }
+        let Some(warning) = drive.system_warning() else {
+            return Ok(Some(false));
+        };
+        writeln!(
+            self.out,
+            "CẢNH BÁO: {warning}. FZ chỉ đọc, nhưng Windows đang chạy vẫn ghi liên tục \
+             và có thể đè lên dữ liệu đã xoá. File cứu được phải lưu sang đĩa khác."
+        )?;
+        if matches!(
+            self.ask("Gõ HETHONG để tiếp tục: ")?.as_deref(),
+            Some("HETHONG" | "hethong")
+        ) {
+            Ok(Some(true))
+        } else {
+            writeln!(self.out, "Đã huỷ.")?;
+            Ok(None)
+        }
+    }
+
     /// Thư mục báo cáo nằm ngoài đĩa nguồn, hỏi lại nếu thư mục hiện tại không đạt.
     fn report_folder(&mut self, source: u32) -> io::Result<Option<PathBuf>> {
         loop {
@@ -271,10 +296,9 @@ impl<'a, R: BufRead, W: Write> App<'a, R, W> {
             return Ok(());
         };
         writeln!(self.out, "\n{}", details(&drive))?;
-        if let Some(reason) = drive.refusal() {
-            writeln!(self.out, "TỪ CHỐI: {reason}.")?;
+        let Some(allow_system) = self.gate(&drive)? else {
             return Ok(());
-        }
+        };
         if drive.offline != Some(true) && !drive.mounts.is_empty() {
             writeln!(
                 self.out,
@@ -294,7 +318,7 @@ impl<'a, R: BufRead, W: Write> App<'a, R, W> {
         }
         let (stamp, when) = timestamp();
         writeln!(self.out, "Đang mở thiết bị...")?;
-        let outcome = match self.host.open(&drive) {
+        let outcome = match self.host.open(&drive, allow_system) {
             Ok(device) => checks::run(&plan, device.as_ref(), &drive, self.host, &mut self.out)?,
             Err(e) => Outcome::failed(e),
         };

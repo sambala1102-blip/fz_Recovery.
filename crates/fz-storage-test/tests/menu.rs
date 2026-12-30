@@ -102,9 +102,16 @@ impl Host for FakeHost {
             drive(3, "UNKNOWN", None),
         ])
     }
-    fn open(&self, expected: &DriveInfo) -> std::result::Result<Box<dyn Device>, String> {
+    fn open(
+        &self,
+        expected: &DriveInfo,
+        allow_system: bool,
+    ) -> std::result::Result<Box<dyn Device>, String> {
         self.opened.set(self.opened.get() + 1);
-        assert_eq!(expected.number, 1, "chỉ đĩa hợp lệ mới được mở");
+        assert!(
+            expected.number == 1 || (expected.number != 2 && allow_system),
+            "chỉ đĩa hợp lệ, hoặc đĩa hệ thống đã xác nhận, mới được mở"
+        );
         let fake = Fake {
             data: data(),
             bad: self.bad,
@@ -158,7 +165,7 @@ fn bad_input_and_refused_disks_never_open() {
     let host = FakeHost::default();
     let out = run(
         &host,
-        "abc\n3\n9\n3\nx\n3\n0\n3\n2\n8\n3\n2\n1\n0\n",
+        "abc\n3\n9\n3\nx\n3\n0\nkhông\n3\n2\n8\n3\nc\n2\n1\n0\n",
         &folder("refuse"),
     );
     assert!(out.contains("Lựa chọn không hợp lệ"));
@@ -167,6 +174,15 @@ fn bad_input_and_refused_disks_never_open() {
     assert!(out.contains("không nhận dạng chắc chắn được"));
     assert!(out.contains("không xác định được đĩa hệ thống"));
     assert_eq!(host.opened.get(), 0);
+}
+
+#[test]
+fn system_disk_opens_only_after_separate_confirmation() {
+    let host = FakeHost::default();
+    let out = run(&host, "3\n3\nc\n3\n3\nHETHONG\nc\n0\n", &folder("system"));
+    assert!(out.contains("Đã huỷ"));
+    assert!(out.contains("Kết quả: PASS"), "{out}");
+    assert_eq!(host.opened.get(), 1);
 }
 
 #[test]

@@ -99,10 +99,9 @@ impl<R: BufRead, W: Write> App<'_, R, W> {
             return Ok(());
         };
         writeln!(self.out, "\n{}", crate::details(&drive))?;
-        if let Some(reason) = drive.refusal() {
-            writeln!(self.out, "TỪ CHỐI: {reason}.")?;
+        let Some(allow_system) = self.gate(&drive)? else {
             return Ok(());
-        }
+        };
         if drive.offline != Some(true) && !drive.mounts.is_empty() {
             writeln!(
                 self.out,
@@ -131,7 +130,7 @@ impl<R: BufRead, W: Write> App<'_, R, W> {
             return Ok(());
         }
         writeln!(self.out, "Đang mở thiết bị...")?;
-        let device = match self.host.open(&drive) {
+        let device = match self.host.open(&drive, allow_system) {
             Ok(d) => d,
             Err(e) => {
                 writeln!(self.out, "Lỗi: {e}")?;

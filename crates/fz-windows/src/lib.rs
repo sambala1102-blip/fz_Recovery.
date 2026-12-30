@@ -113,12 +113,19 @@ impl DriveInfo {
             && self.logical_sector == other.logical_sector
     }
 
-    /// Lý do không được mở thiết bị để đọc, nếu có.
-    pub fn refusal(&self) -> Option<&'static str> {
+    /// Cảnh báo đĩa hệ thống: chỉ mở khi người dùng xác nhận riêng.
+    pub fn system_warning(&self) -> Option<&'static str> {
         match self.system {
-            Some(true) => return Some("đây là đĩa hệ thống"),
-            None => return Some("không xác định được đĩa hệ thống"),
-            Some(false) => {}
+            Some(true) => Some("đây là đĩa hệ thống"),
+            None => Some("không xác định được đĩa hệ thống"),
+            Some(false) => None,
+        }
+    }
+
+    /// Lý do không được mở thiết bị để đọc, nếu có.
+    pub fn refusal(&self, allow_system: bool) -> Option<&'static str> {
+        if let Some(warning) = self.system_warning().filter(|_| !allow_system) {
+            return Some(warning);
         }
         if self.identity.is_empty() {
             return Some(
@@ -151,7 +158,8 @@ pub trait Device: StorageReader {
 pub trait Host {
     fn drives(&self) -> Result<Vec<DriveInfo>, String>;
     /// Mở chỉ đọc; thất bại nếu thiết bị trên handle không khớp `expected`.
-    fn open(&self, expected: &DriveInfo) -> Result<Box<dyn Device>, String>;
+    /// `allow_system`: người dùng đã xác nhận riêng cho đĩa hệ thống.
+    fn open(&self, expected: &DriveInfo, allow_system: bool) -> Result<Box<dyn Device>, String>;
     /// Chỉ `Ok` khi chứng minh được `dir` nằm ngoài đĩa `source`.
     fn check_output(&self, dir: &Path, source: u32) -> Result<(), String>;
     fn cancelled(&self) -> bool;
@@ -207,9 +215,9 @@ mod tests {
         };
         let mut drives = [drive(1, "a"), drive(2, "b"), drive(3, "a")];
         drop_duplicate_identities(&mut drives);
-        assert!(drives[0].refusal().is_some());
-        assert!(drives[1].refusal().is_none());
-        assert!(drives[2].refusal().is_some());
+        assert!(drives[0].refusal(false).is_some());
+        assert!(drives[1].refusal(false).is_none());
+        assert!(drives[2].refusal(false).is_some());
     }
 
     #[test]
