@@ -1,21 +1,13 @@
-name: Chẩn đoán quick format
-
+name: Thí nghiệm đường dẫn và nhật ký NTFS
 on:
   push:
-    branches: [fz-recovery]
-    paths: ["tests/windows_format_lab.*", ".github/workflows/diag.yml", "crates/**"]
-
-concurrency:
-  group: diag
-  cancel-in-progress: true
-
+    branches: [fz-lab]
 permissions:
   contents: read
-
 jobs:
-  diag:
+  lab:
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - name: Tải mã
         working-directory: ${{ runner.temp }}
@@ -25,9 +17,9 @@ jobs:
           git fetch -q --depth=1 "${{ github.server_url }}/${{ github.repository }}" "${{ github.sha }}"
           if ($LASTEXITCODE) { exit 1 }
           git checkout -q FETCH_HEAD
-      - name: Build fz.exe
+      - name: Build fz.exe (chỉ để đo)
         working-directory: ${{ runner.temp }}/src
         run: cargo build --release --locked -p fz-cli
-      - name: Chẩn đoán
+      - name: Thí nghiệm
         working-directory: ${{ runner.temp }}/src
-        run: ./tests/windows_format_lab.ps1
+        run: ./tests/windows_path_lab.ps1
