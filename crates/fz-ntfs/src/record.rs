@@ -52,6 +52,8 @@ pub struct Attribute<'a> {
     pub type_code: u32,
     /// Attribute có tên (ví dụ alternate data stream).
     pub named: bool,
+    /// Tên attribute (UTF-16LE), rỗng nếu không có.
+    pub name: &'a [u8],
     pub flags: u16,
     pub body: Body<'a>,
 }
@@ -172,9 +174,19 @@ pub fn parse(buf: &[u8]) -> Result<Record<'_>> {
             },
             _ => return Err(Error::Invalid("cờ non-resident")),
         };
+        let name_length = usize::from(u8_at(a, 9)?).saturating_mul(2);
+        let name_start = usize::from(u16_at(a, 0x0A)?);
         attributes.push(Attribute {
             type_code,
-            named: u8_at(a, 9)? != 0,
+            named: name_length != 0,
+            name: if name_length == 0 {
+                &[]
+            } else {
+                name_start
+                    .checked_add(name_length)
+                    .and_then(|end| a.get(name_start..end))
+                    .ok_or(Error::Invalid("tên attribute"))?
+            },
             flags: u16_at(a, 0x0C)?,
             body,
         });

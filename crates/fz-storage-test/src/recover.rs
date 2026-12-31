@@ -295,7 +295,7 @@ impl<R: BufRead, W: Write> App<'_, R, W> {
                     path: f.path,
                     size: f.size,
                     content_record: f.content_record,
-                    deleted_at: None,
+                    deleted_at: f.deleted_at,
                     note: f.note,
                 })
                 .collect()
@@ -347,7 +347,7 @@ impl<R: BufRead, W: Write> App<'_, R, W> {
             "Trạng thái\tKích thước\tĐường dẫn gốc\tVị trí\tKết quả nội dung\tSố đoạn\tXoá trước lúc quét\tGhi chú\n",
         );
         for (f, o) in found.iter().zip(&outcomes) {
-            // Chỉ $I của Thùng rác cho biết thời điểm xoá.
+            // Thời điểm xoá có từ $I của Thùng rác, hoặc từ $UsnJrnl.
             let elapsed = f.deleted_at.map_or("?".into(), |t| {
                 format!("{} phút", scanned_at.saturating_sub(t) / 600_000_000)
             });

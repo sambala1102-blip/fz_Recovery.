@@ -166,6 +166,25 @@ impl Catalog {
         type_code: u32,
         named: bool,
     ) -> Result<Option<Data>> {
+        self.collect(volume, number, |a| {
+            a.type_code == type_code && a.named == named
+        })
+    }
+
+    /// Stream $DATA có tên `name`, ví dụ `$J` của `$UsnJrnl`.
+    pub fn named_data(&self, volume: &Volume, number: u64, name: &str) -> Result<Option<Data>> {
+        let wanted: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        self.collect(volume, number, |a| {
+            a.type_code == ATTR_DATA && a.name == wanted.as_slice()
+        })
+    }
+
+    fn collect(
+        &self,
+        volume: &Volume,
+        number: u64,
+        wanted_attribute: impl Fn(&record::Attribute) -> bool,
+    ) -> Result<Option<Data>> {
         let mut records = vec![number];
         records.extend(self.extensions.get(&number).into_iter().flatten());
         let wanted = self.entries.get(&number).map(|e| (e.sequence, e.in_use));
@@ -188,7 +207,7 @@ impl Catalog {
                 }
             }
             for a in &rec.attributes {
-                if a.type_code != type_code || a.named != named {
+                if !wanted_attribute(a) {
                     continue;
                 }
                 let compression = a.compression(volume.boot.cluster_size)?;
