@@ -1,6 +1,6 @@
 //! Quét NTFS ngay trên thiết bị đang mở chỉ đọc, ghi file cứu được sang đĩa khác.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -9,7 +9,7 @@ use std::time::Instant;
 use fz_core::{Result as FzResult, Status};
 use fz_integrity::Sha256;
 use fz_ntfs::catalog::{Bitmap, Catalog};
-use fz_ntfs::volume::Volume;
+use fz_ntfs::volume::{Data, Volume};
 use fz_recovery::{Report, Target, Written};
 use fz_storage::{CachedReader, StorageReader};
 use fz_windows::{Device, DriveInfo};
@@ -26,6 +26,65 @@ impl StorageReader for Borrowed<'_> {
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> FzResult<usize> {
         self.0.read_at(offset, buf)
+    }
+}
+
+/// Kết quả của một mục sau khi ghi: những gì thật sự đọc được.
+#[derive(Default)]
+struct Outcome {
+    /// `None`: không ghi được nội dung.
+    written: Option<Written>,
+    /// Số đoạn trên đĩa theo metadata; 0 nếu không biết hoặc dữ liệu nằm trong MFT.
+    fragments: usize,
+    /// Đã thử đọc nội dung (người dùng chọn lưu file).
+    tried: bool,
+    /// `Some` khi có thư mục bản gốc để so.
+    matches_original: Option<bool>,
+}
+
+impl Outcome {
+    fn class(&self) -> String {
+        let Some(w) = &self.written else {
+            return if self.tried {
+                "chỉ còn metadata".into()
+            } else {
+                "chưa đọc nội dung".into()
+            };
+        };
+        match self.matches_original {
+            Some(true) => "khớp SHA-256 bản gốc".into(),
+            _ if w.all_zero => "nội dung toàn số 0 (nghi đã TRIM)".into(),
+            _ if w.zero_blocks > 0 => format!(
+                "có {}/{} khối 4 KB toàn số 0 (nghi mất một phần)",
+                w.zero_blocks, w.blocks
+            ),
+            Some(false) => "đọc được nhưng không khớp bản gốc nào".into(),
+            None => "đọc được, chưa xác minh".into(),
+        }
+    }
+}
+
+/// Số đơn vị 100 ns từ 1601 tới bây giờ.
+fn filetime_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u64::try_from(d.as_nanos() / 100).ok())
+        .unwrap_or(0)
+        .saturating_add(116_444_736_000_000_000)
+}
+
+/// Đường dẫn tương đối của bản gốc trùng với phần cuối đường dẫn cứu được.
+fn same_path(recovered: &str, relative: &str) -> bool {
+    let clean = |s: &str| s.replace('/', "\\").to_lowercase();
+    format!("\\{}", clean(recovered)).ends_with(&format!("\\{}", clean(relative)))
+}
+
+fn yes_no(v: Option<bool>, yes: &'static str, no: &'static str) -> &'static str {
+    match v {
+        Some(true) => yes,
+        Some(false) => no,
+        None => "không truy vấn được",
     }
 }
 
@@ -121,6 +180,9 @@ impl<R: BufRead, W: Write> App<'_, R, W> {
                 return Ok(());
             }
         };
+        let minutes = self
+            .ask("Đã xoá cách đây bao nhiêu phút? (Enter = không rõ): ")?
+            .and_then(|t| t.parse::<u64>().ok());
         let Some(reports) = self.report_folder(drive.number)? else {
             return Ok(());
         };
@@ -174,6 +236,25 @@ impl<R: BufRead, W: Write> App<'_, R, W> {
             return Ok(());
         };
 
+        let trim = self.host.trim_state(&drive);
+        let conditions = vec![
+            format!(
+                "TRIM của Windows (NTFS): {}",
+                yes_no(trim.windows, "bật", "tắt")
+            ),
+            format!(
+                "Thiết bị báo hỗ trợ TRIM: {}",
+                yes_no(trim.device, "có", "không")
+            ),
+            format!(
+                "Từ lúc xoá đến lúc quét (người dùng nhập): {}",
+                minutes.map_or("không rõ".into(), |m| format!("{m} phút"))
+            ),
+        ];
+        for text in &conditions {
+            writeln!(self.out, "{text}")?;
+        }
+        let scanned_at = filetime_now();
         let started = Instant::now();
         writeln!(self.out, "Đang đọc $MFT...")?;
         let loaded = Volume::open(&source, start).and_then(|volume| {
@@ -242,30 +323,44 @@ impl<R: BufRead, W: Write> App<'_, R, W> {
                 found.len().saturating_sub(SHOWN)
             )?;
         }
-        let mut summary = vec![
-            format!("Volume tại offset {start}"),
-            format!("Tìm thấy {} mục, {seconds:.1} s", found.len()),
-        ];
+        let mut summary = vec![format!("Volume tại offset {start}")];
+        summary.extend(conditions);
+        summary.push(format!("Tìm thấy {} mục, {seconds:.1} s", found.len()));
         if catalog.bad_records > 0 {
             summary.push(format!("{} MFT record hỏng", catalog.bad_records));
         }
 
-        let mut list_text = String::new();
-        for f in &found {
+        let mut outcomes: Vec<Outcome> = found.iter().map(|_| Outcome::default()).collect();
+        if !found.is_empty() {
+            if let Some(output) = self.output_folder(drive.number)? {
+                self.write_out(
+                    (&volume, &catalog),
+                    &found,
+                    &drive,
+                    &output,
+                    &mut outcomes,
+                    &mut summary,
+                )?;
+            }
+        }
+        let mut list_text = String::from(
+            "Trạng thái\tKích thước\tĐường dẫn gốc\tVị trí\tKết quả nội dung\tSố đoạn\tXoá trước lúc quét\tGhi chú\n",
+        );
+        for (f, o) in found.iter().zip(&outcomes) {
+            // Chỉ $I của Thùng rác cho biết thời điểm xoá.
+            let elapsed = f.deleted_at.map_or("?".into(), |t| {
+                format!("{} phút", scanned_at.saturating_sub(t) / 600_000_000)
+            });
             list_text.push_str(&format!(
-                "{:?}\t{}\t{}\t{}\t{}\n",
+                "{:?}\t{}\t{}\t{}\t{}\t{}\t{elapsed}\t{}\n",
                 f.status,
                 f.size.map_or("?".into(), |s| s.to_string()),
                 f.path,
                 f.place,
+                o.class(),
+                o.fragments,
                 f.note
             ));
-        }
-
-        if !found.is_empty() {
-            if let Some(output) = self.output_folder(drive.number)? {
-                self.write_out(&volume, &catalog, &found, &drive, &output, &mut summary)?;
-            }
         }
         if !device.still_present() {
             summary.push("CẢNH BÁO: thiết bị bị tháo hoặc mất kết nối trong lúc chạy".into());
@@ -323,11 +418,11 @@ impl<R: BufRead, W: Write> App<'_, R, W> {
 
     fn write_out(
         &mut self,
-        volume: &Volume,
-        catalog: &Catalog,
+        (volume, catalog): (&Volume, &Catalog),
         found: &[Found],
         drive: &DriveInfo,
         output: &Path,
+        outcomes: &mut [Outcome],
         summary: &mut Vec<String>,
     ) -> io::Result<()> {
         let mut report = match Report::create(output) {
@@ -343,8 +438,7 @@ impl<R: BufRead, W: Write> App<'_, R, W> {
             return Ok(());
         }
         let (mut written, mut zeroed, mut failed) = (0u64, 0u64, 0u64);
-        let mut files: Vec<Written> = Vec::new();
-        for (i, f) in found.iter().enumerate() {
+        for (i, (f, outcome)) in found.iter().zip(outcomes.iter_mut()).enumerate() {
             if self.host.cancelled() {
                 summary.push("Người dùng dừng khi đang ghi (Ctrl+C)".into());
                 break;
@@ -364,23 +458,37 @@ impl<R: BufRead, W: Write> App<'_, R, W> {
                     None
                 }
             };
-            if let Some(w) = &done {
+            outcome.tried = true;
+            outcome.fragments = f
+                .content_record
+                .and_then(|r| catalog.data(volume, r).ok().flatten())
+                .map_or(0, |d| match d {
+                    Data::Mapped { runs, .. } => runs.iter().filter(|r| r.lcn.is_some()).count(),
+                    Data::Resident(_) => 0,
+                });
+            outcome.written = done;
+            if let Some(w) = &outcome.written {
                 written = written.saturating_add(1);
                 if w.all_zero {
                     zeroed = zeroed.saturating_add(1);
-                    note.push_str("; nội dung toàn số 0");
                 }
+                note = format!("{note}; {}", outcome.class());
             }
             let times = f
                 .content_record
                 .and_then(|r| catalog.entries.get(&r))
                 .and_then(|e| e.times);
-            if let Err(e) = report.add(f.status, &f.path, done.as_ref(), times, f.deleted_at, &note)
-            {
+            if let Err(e) = report.add(
+                f.status,
+                &f.path,
+                outcome.written.as_ref(),
+                times,
+                f.deleted_at,
+                &note,
+            ) {
                 writeln!(self.out, "Không ghi được fz-report.csv: {e}")?;
                 break;
             }
-            files.extend(done);
             write!(
                 self.out,
                 "\r  đang ghi {}/{}",
@@ -401,11 +509,36 @@ impl<R: BufRead, W: Write> App<'_, R, W> {
                 "File toàn số 0 thường là do SSD đã TRIM vùng đó: dữ liệu không còn đọc được."
             )?;
         }
-        self.score(&files, summary)
+        self.score(found, outcomes, summary)?;
+        let count = |test: &dyn Fn(&Written) -> bool| {
+            outcomes
+                .iter()
+                .filter(|o| o.written.as_ref().is_some_and(test))
+                .count()
+        };
+        summary.push(format!(
+            "Metadata tìm được: {} mục, trong đó còn tên: {}. Ghi ra được nội dung: {}; trong đó toàn số 0: {}, \
+             có một phần khối toàn số 0: {} (có thể là số 0 vốn có trong file)",
+            found.len(),
+            found
+                .iter()
+                .filter(|f| f.path != "?" && !f.path.starts_with("$Orphan\\record-"))
+                .count(),
+            count(&|_| true),
+            count(&|w| w.all_zero),
+            count(&|w| !w.all_zero && w.zero_blocks > 0),
+        ));
+        writeln!(self.out, "{}", summary.last().map_or("", String::as_str))?;
+        Ok(())
     }
 
     /// So mã băm với bản gốc người dùng giữ ở nơi khác.
-    fn score(&mut self, got: &[Written], summary: &mut Vec<String>) -> io::Result<()> {
+    fn score(
+        &mut self,
+        found: &[Found],
+        outcomes: &mut [Outcome],
+        summary: &mut Vec<String>,
+    ) -> io::Result<()> {
         let Some(text) = self.ask("Thư mục bản gốc để chấm điểm (Enter = bỏ qua): ")?
         else {
             return Ok(());
@@ -413,23 +546,25 @@ impl<R: BufRead, W: Write> App<'_, R, W> {
         if text.is_empty() {
             return Ok(());
         }
-        let originals = files_under(Path::new(text.trim_matches('"')));
+        let root = PathBuf::from(text.trim_matches('"'));
+        let originals = files_under(&root);
         if originals.is_empty() {
             writeln!(self.out, "Không có file nào trong thư mục đó.")?;
             return Ok(());
         }
-        let hashes: HashSet<&str> = got.iter().map(|w| w.sha256.as_str()).collect();
-        let named: HashSet<(String, &str)> = got
-            .iter()
-            .filter_map(|w| {
-                Some((
-                    w.path.file_name()?.to_str()?.to_lowercase(),
-                    w.sha256.as_str(),
-                ))
-            })
-            .collect();
-        let (mut content, mut name) = (0usize, 0usize);
+        // mã băm -> (tên file cứu được, đường dẫn gốc đã phục hồi)
+        let mut got: HashMap<&str, Vec<(String, &str)>> = HashMap::new();
+        for (f, o) in found.iter().zip(outcomes.iter()) {
+            if let Some(w) = &o.written {
+                let name = w.path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                got.entry(&w.sha256)
+                    .or_default()
+                    .push((name.to_lowercase(), &f.path));
+            }
+        }
+        let (mut content, mut name, mut path_ok) = (0usize, 0usize, 0usize);
         let mut missing = Vec::new();
+        let mut known = HashSet::new();
         for path in &originals {
             let hash = file_hash(path);
             let file = path
@@ -437,19 +572,43 @@ impl<R: BufRead, W: Write> App<'_, R, W> {
                 .and_then(|n| n.to_str())
                 .unwrap_or("")
                 .to_lowercase();
-            match hash.as_deref() {
-                Some(h) if hashes.contains(h) => {
+            let relative = path
+                .strip_prefix(&root)
+                .ok()
+                .and_then(|p| p.to_str())
+                .unwrap_or(&file);
+            match hash.as_deref().and_then(|h| got.get(h)) {
+                Some(copies) => {
                     content = content.saturating_add(1);
-                    if named.contains(&(file, h)) {
+                    if copies.iter().any(|c| c.0 == file) {
                         name = name.saturating_add(1);
                     }
+                    if copies.iter().any(|c| same_path(c.1, relative)) {
+                        path_ok = path_ok.saturating_add(1);
+                    }
                 }
-                _ => missing.push(path.display().to_string()),
+                None => missing.push(path.display().to_string()),
             }
+            known.extend(hash);
         }
+        for o in outcomes.iter_mut() {
+            o.matches_original = o.written.as_ref().map(|w| known.contains(&w.sha256));
+        }
+        let fragmented = |ok: bool| {
+            outcomes
+                .iter()
+                .filter(|o| o.fragments > 1 && (!ok || o.matches_original == Some(true)))
+                .count()
+        };
         let total = originals.len();
         summary.push(format!(
-            "Chấm điểm theo {total} file gốc: đúng nội dung {content}/{total}, đúng cả tên {name}/{total}"
+            "Chấm điểm theo {total} file gốc: đúng nội dung {content}/{total}, đúng cả tên {name}/{total}, đúng cả đường dẫn {path_ok}/{total}"
+        ));
+        writeln!(self.out, "{}", summary.last().map_or("", String::as_str))?;
+        summary.push(format!(
+            "File phân mảnh đã xử lý: {}, khớp bản gốc: {}",
+            fragmented(false),
+            fragmented(true)
         ));
         writeln!(self.out, "{}", summary.last().map_or("", String::as_str))?;
         for path in missing.iter().take(10) {
@@ -457,5 +616,35 @@ impl<R: BufRead, W: Write> App<'_, R, W> {
         }
         summary.extend(missing.iter().map(|m| format!("Chưa cứu được: {m}")));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_content_and_paths() {
+        let written = |all_zero, zero_blocks| Written {
+            path: PathBuf::new(),
+            size: 8192,
+            sha256: String::new(),
+            all_zero,
+            blocks: 2,
+            zero_blocks,
+        };
+        let mut o = Outcome::default();
+        assert_eq!(o.class(), "chưa đọc nội dung");
+        o.tried = true;
+        assert_eq!(o.class(), "chỉ còn metadata");
+        o.written = Some(written(true, 2));
+        assert!(o.class().contains("nghi đã TRIM"));
+        o.written = Some(written(false, 1));
+        assert!(o.class().contains("1/2"));
+        o.matches_original = Some(true);
+        assert!(o.class().contains("khớp SHA-256"));
+        assert!(same_path("T:\\Dự án\\a.txt", "Dự án/a.txt"));
+        assert!(!same_path("$Orphan\\a.txt", "Dự án\\a.txt"));
+        assert!(!same_path("T:\\xa.txt", "a.txt"));
     }
 }

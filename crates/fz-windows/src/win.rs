@@ -9,7 +9,9 @@ use fz_core::{Error, Result as FzResult};
 use fz_storage::{AlignedReader, SectorDevice, StorageReader};
 
 use crate::sys::{self, Query};
-use crate::{drop_duplicate_identities, judge_output, parse, Bus, Device, DriveInfo, Host};
+use crate::{
+    drop_duplicate_identities, judge_output, parse, Bus, Device, DriveInfo, Host, TrimState,
+};
 
 const SHARE_READ_WRITE: u32 = 0x1 | 0x2;
 const MAX_DISKS: u32 = 64;
@@ -278,6 +280,22 @@ impl Host for WindowsHost {
             disks.push((number, describe(&handle, number)?.bus));
         }
         judge_output(&disks, source)
+    }
+
+    fn trim_state(&self, drive: &DriveInfo) -> TrimState {
+        // Đường dẫn đầy đủ để không chạy nhầm chương trình cùng tên.
+        let windows = sys::windows_directory().ok().and_then(|dir| {
+            let out = std::process::Command::new(format!(r"{dir}\System32\fsutil.exe"))
+                .args(["behavior", "query", "DisableDeleteNotify"])
+                .output()
+                .ok()?;
+            parse::delete_notify(&String::from_utf8_lossy(&out.stdout))
+        });
+        let device = open_for_query(&disk_path(drive.number))
+            .ok()
+            .and_then(|h| sys::query(&h, Query::TrimProperty).ok())
+            .and_then(|b| parse::trim_enabled(&b));
+        TrimState { windows, device }
     }
 
     fn cancelled(&self) -> bool {

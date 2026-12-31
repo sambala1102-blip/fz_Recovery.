@@ -85,6 +85,28 @@ pub fn disk_id(buf: &[u8]) -> Option<String> {
 }
 
 /// `GET_LENGTH_INFORMATION`.
+/// `DEVICE_TRIM_DESCRIPTOR`: Version, Size, TrimEnabled.
+pub fn trim_enabled(buf: &[u8]) -> Option<bool> {
+    buf.get(8).map(|&b| b != 0)
+}
+
+/// Kết quả `fsutil behavior query DisableDeleteNotify`: `true` là TRIM đang bật.
+/// Windows cũ không ghi tên filesystem ở đầu dòng.
+pub fn delete_notify(text: &str) -> Option<bool> {
+    let value = |prefix: &str| {
+        text.lines().find_map(|line| {
+            let rest = line.trim().strip_prefix(prefix)?;
+            let rest = rest.trim_start().strip_prefix('=')?;
+            match rest.trim_start().chars().next()? {
+                '0' => Some(true),
+                '1' => Some(false),
+                _ => None,
+            }
+        })
+    };
+    value("NTFS DisableDeleteNotify").or_else(|| value("DisableDeleteNotify"))
+}
+
 pub fn length(buf: &[u8]) -> Option<u64> {
     u64_at(buf, 0).ok()
 }
@@ -162,5 +184,18 @@ mod tests {
         assert_eq!(extents(&b), None);
         b[..4].fill(0xFF);
         assert_eq!(extents(&b), None);
+    }
+
+    #[test]
+    fn reads_trim_settings() {
+        let text = "NTFS DisableDeleteNotify = 0  (Allows TRIM)\r\nReFS DisableDeleteNotify = 1";
+        assert_eq!(super::delete_notify(text), Some(true));
+        assert_eq!(super::delete_notify("DisableDeleteNotify = 1"), Some(false));
+        assert_eq!(super::delete_notify("Lỗi"), None);
+        assert_eq!(
+            super::trim_enabled(&[0, 0, 0, 0, 0, 0, 0, 0, 1]),
+            Some(true)
+        );
+        assert_eq!(super::trim_enabled(&[0; 4]), None);
     }
 }

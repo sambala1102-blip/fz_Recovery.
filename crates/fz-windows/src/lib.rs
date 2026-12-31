@@ -162,10 +162,23 @@ pub trait Host {
     fn open(&self, expected: &DriveInfo, allow_system: bool) -> Result<Box<dyn Device>, String>;
     /// Chỉ `Ok` khi chứng minh được `dir` nằm ngoài đĩa `source`.
     fn check_output(&self, dir: &Path, source: u32) -> Result<(), String>;
+    /// Chỉ truy vấn, không đổi cài đặt nào.
+    fn trim_state(&self, _drive: &DriveInfo) -> TrimState {
+        TrimState::default()
+    }
     fn cancelled(&self) -> bool;
     fn clear_cancel(&self);
     /// Đỉnh bộ nhớ của tiến trình, byte.
     fn peak_memory(&self) -> Option<u64>;
+}
+
+/// Trạng thái TRIM, chỉ để ghi vào báo cáo. `None`: không truy vấn được.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TrimState {
+    /// Cài đặt của Windows cho NTFS (`fsutil behavior query DisableDeleteNotify`).
+    pub windows: Option<bool>,
+    /// Thiết bị có báo hỗ trợ TRIM không.
+    pub device: Option<bool>,
 }
 
 /// `disks`: các đĩa vật lý chứa volume của thư mục đích, kèm loại bus.

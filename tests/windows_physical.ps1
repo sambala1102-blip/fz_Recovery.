@@ -56,7 +56,7 @@ Check "đĩa hệ thống không mở nếu chưa xác nhận riêng" ($text -ma
 $text = Menu @("3", "$sys", "HETHONG", "c", "4", "$sys", "HETHONG", "", "c")
 Check "đĩa hệ thống đọc được sau khi xác nhận" (([regex]::Matches($text, "Kết quả: PASS")).Count -eq 2)
 # Quét thử volume Windows đang chạy (không lưu file).
-$text = Menu @("11", "$sys", "HETHONG", "2", "c", "")
+$text = Menu @("11", "$sys", "HETHONG", "2", "", "c", "")
 Check "mục 11 đọc được đĩa hệ thống" ($text -match "Tìm thấy \d+ mục|Chọn volume")
 $text = Menu @("3", "$n", "c", "4", "$n", "", "c", "5", "$n", "c", "6", "$n", "", "c",
     "7", "$n", "c", "8", "$n", "c", "9", "$n", $copy, "c")
@@ -118,9 +118,11 @@ $n = (Get-DiskImage -ImagePath $vhd).Number
 Set-Disk -Number $n -IsOffline $true
 Start-Sleep 3
 Remove-Item -Recurse -Force $Reports -ErrorAction SilentlyContinue
-$text = Menu @("8", "$n", "c", "11", "$n", "1", "c", $out, $originals, "8", "$n", "c")
+$text = Menu @("8", "$n", "c", "11", "$n", "1", "0", "c", $out, $originals, "8", "$n", "c")
 Check "mục 11 cứu đủ 30/30 file đã Empty, đúng nội dung và tên" ($text -match "đúng nội dung 30/30, đúng cả tên 30/30")
 $hashes = [regex]::Matches($text, "SHA-256: ([0-9a-f]{64})") | ForEach-Object { $_.Groups[1].Value }
+Check "báo cáo mục 11 có đường dẫn và trạng thái TRIM" ($text -match "đúng cả đường dẫn 30/30" -and $text -match "TRIM của Windows \(NTFS\): (bật|tắt)" -and $text -match "Thiết bị báo hỗ trợ TRIM: ")
+$text -split "`n" | Where-Object { $_ -match "TRIM|Metadata tìm được|phân mảnh|Chấm điểm" } | Write-Host
 Check "đĩa không đổi sau khi quét và phục hồi" ($hashes.Count -ge 2 -and $hashes[0] -eq $hashes[-1])
 Set-Disk -Number $n -IsOffline $false
 DiskPart-Run @("select vdisk file=`"$vhd`"", "detach vdisk")

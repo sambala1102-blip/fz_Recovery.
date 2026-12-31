@@ -129,6 +129,9 @@ pub struct Written {
     pub sha256: String,
     /// File khác rỗng nhưng mọi byte là 0: thường là dữ liệu đã bị TRIM hoặc ghi đè.
     pub all_zero: bool,
+    /// Số khối 4 KiB của file, và số khối trong đó toàn số 0.
+    pub blocks: u64,
+    pub zero_blocks: u64,
 }
 
 struct Hashing<W> {
@@ -136,6 +139,24 @@ struct Hashing<W> {
     hash: Sha256,
     size: u64,
     nonzero: bool,
+    /// Số byte đã có trong khối 4 KiB hiện tại, và khối đó đã có byte khác 0 chưa.
+    fill: usize,
+    block_nonzero: bool,
+    blocks: u64,
+    zero_blocks: u64,
+}
+
+const BLOCK: usize = 4096;
+
+impl<W> Hashing<W> {
+    fn end_block(&mut self) {
+        self.blocks = self.blocks.saturating_add(1);
+        if !self.block_nonzero {
+            self.zero_blocks = self.zero_blocks.saturating_add(1);
+        }
+        self.fill = 0;
+        self.block_nonzero = false;
+    }
 }
 
 impl<W: Write> Write for Hashing<W> {
@@ -143,7 +164,20 @@ impl<W: Write> Write for Hashing<W> {
         let n = self.inner.write(buf)?;
         let written = buf.get(..n).unwrap_or(buf);
         self.hash.update(written);
-        self.nonzero = self.nonzero || written.iter().any(|&b| b != 0);
+        let mut rest = written;
+        while !rest.is_empty() {
+            let take = BLOCK.saturating_sub(self.fill).min(rest.len());
+            let (head, tail) = rest.split_at(take);
+            if head.iter().any(|&b| b != 0) {
+                self.block_nonzero = true;
+                self.nonzero = true;
+            }
+            self.fill = self.fill.saturating_add(take);
+            if self.fill == BLOCK {
+                self.end_block();
+            }
+            rest = tail;
+        }
         self.size = self.size.saturating_add(n as u64);
         Ok(n)
     }
@@ -172,6 +206,10 @@ pub fn write_new(
         hash: Sha256::new(),
         size: 0,
         nonzero: false,
+        fill: 0,
+        block_nonzero: false,
+        blocks: 0,
+        zero_blocks: 0,
     };
     let filled = fill(&mut out).and_then(|()| Ok(out.flush()?));
     if let Err(e) = filled {
@@ -180,7 +218,12 @@ pub fn write_new(
         mark_incomplete(&path);
         return Err(e);
     }
+    if out.fill > 0 {
+        out.end_block();
+    }
     Ok(Written {
+        blocks: out.blocks,
+        zero_blocks: out.zero_blocks,
         path,
         size: out.size,
         all_zero: out.size > 0 && !out.nonzero,
@@ -381,5 +424,20 @@ mod tests {
             safe_components("CON.txt\\a. \\x:y"),
             ["_CON.txt", "a. _", "x_y"]
         );
+    }
+
+    #[test]
+    fn counts_zero_blocks() {
+        let dir = std::env::temp_dir().join(format!("fz-zero-{}", std::process::id()));
+        let written = write_new(&dir, "a", |w| {
+            w.write_all(&[1; 100])?;
+            w.write_all(&[0; 12188])?;
+            Ok(w.write_all(&[0; 10])?)
+        })
+        .unwrap();
+        // Khối 1 có dữ liệu; khối 2, 3 và đuôi 10 byte toàn số 0.
+        assert_eq!((written.blocks, written.zero_blocks), (4, 3));
+        assert!(!written.all_zero);
+        fs::remove_dir_all(dir).unwrap();
     }
 }
