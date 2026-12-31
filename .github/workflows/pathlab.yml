@@ -17,9 +17,6 @@ jobs:
           git fetch -q --depth=1 "${{ github.server_url }}/${{ github.repository }}" "${{ github.sha }}"
           if ($LASTEXITCODE) { exit 1 }
           git checkout -q FETCH_HEAD
-      - name: Build fz.exe (chỉ để đo)
-        working-directory: ${{ runner.temp }}/src
-        run: cargo build --release --locked -p fz-cli
       - name: Thí nghiệm
         working-directory: ${{ runner.temp }}/src
-        run: ./tests/windows_path_lab.ps1
+        run: ./tests/windows_log_lab.ps1
