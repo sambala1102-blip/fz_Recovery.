@@ -428,7 +428,7 @@ mod tests {
 
     #[test]
     fn counts_zero_blocks() {
-        let dir = std::env::temp_dir().join(format!("fz-zero-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("fz-blocks-{}", std::process::id()));
         let written = write_new(&dir, "a", |w| {
             w.write_all(&[1; 100])?;
             w.write_all(&[0; 12188])?;
