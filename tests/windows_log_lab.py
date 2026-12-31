@@ -1,5 +1,5 @@
 """$LogFile còn giữ được gì mà MFT, INDX không còn: tên, thư mục cha, vị trí dữ liệu."""
-import bisect, collections, json, os, random, struct, sys
+import bisect, collections, csv, json, os, random, struct, sys
 
 from windows_path_lab import LOW, Volume, attributes, file_name, fixup, log_pages, positions
 
@@ -44,7 +44,8 @@ def truth(image, out):
         if e["used"] and e["name"] and e["name"].startswith("hồ sơ "):
             data = v.data(e["raw"])
             files[e["name"]] = dict(number=n, seq=e["seq"], parent=e["parent"] & LOW,
-                                    runs=mapping_bytes(e["raw"]).hex(), size=len(data))
+                                    runs=mapping_bytes(e["raw"]).hex(), size=len(data),
+                                    path=v.path(n))
     with open(out, "w", encoding="utf-8") as f:
         json.dump(files, f, ensure_ascii=False)
     print(f"file cần theo dõi: {len(files)}")
@@ -64,9 +65,19 @@ def log_records(log):
             at += 8
 
 
-def analyze(image, listing):
+def analyze(image, listing, report=None):
     with open(listing, encoding="utf-8") as f:
         files = json.load(f)
+    if report:
+        with open(report, encoding="utf-8-sig") as f:
+            rows = list(csv.DictReader(f))
+        got = {r["original_path"]: r for r in rows}
+        paths = {t["path"]: t for t in files.values()}
+        right = [p for p in paths if p in got]
+        sized = sum(got[p]["size"] == str(paths[p]["size"]) or "$LogFile" in got[p]["note"] for p in right)
+        wrong = sorted(p for p in got if p.startswith("Khách hàng\\") and p not in paths)
+        print(f"FZ đúng đường dẫn: {len(right)}/{len(paths)} (từ $LogFile: "
+              f"{sum('$LogFile' in got[p]['note'] for p in right)}), đường dẫn sai: {len(wrong)} {wrong[:3]}")
     v = Volume(image)
     raw_log = v.data(v.records[2]["raw"])
     log = log_pages(raw_log)
