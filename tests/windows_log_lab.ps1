@@ -16,8 +16,7 @@ function Attach { DiskPart-Run @("select vdisk file=`"$vhd`"", "attach vdisk"); 
 function Detach { Write-VolumeCache -DriveLetter T; Start-Sleep 8; DiskPart-Run @("select vdisk file=`"$vhd`"", "detach vdisk") }
 
 $cases = @()
-foreach ($age in 0, 5000) { foreach ($after in 0, 300, 1500, 6000) { $cases += @{ Age = $age; After = $after; Format = $false } } }
-$cases += @{ Age = 0; After = 0; Format = $true }
+foreach ($age in 0, 5000) { foreach ($after in 0, 300) { $cases += @{ Age = $age; After = $after; Format = $false } } }
 
 foreach ($c in $cases) {
     Write-Host "=== tạo file khác trước khi xoá: $($c.Age), ghi thêm sau khi xoá: $($c.After), quick format: $($c.Format)"

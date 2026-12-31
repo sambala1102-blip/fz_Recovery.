@@ -1,5 +1,5 @@
 """$LogFile còn giữ được gì mà MFT, INDX không còn: tên, thư mục cha, vị trí dữ liệu."""
-import collections, json, os, random, struct, sys
+import bisect, collections, json, os, random, struct, sys
 
 from windows_path_lab import LOW, Volume, attributes, file_name, fixup, log_pages, positions
 
@@ -18,6 +18,13 @@ def fill(folder, count, seed):
     for i in range(int(count)):
         with open(os.path.join(folder, f"khac-{seed}-{i:05d}.bin"), "wb") as f:
             f.write(os.urandom(3000))
+
+
+def range_find(data, needle):
+    at = data.find(needle)
+    while at >= 0:
+        yield at
+        at = data.find(needle, at + 1)
 
 
 def mapping_bytes(record):
@@ -41,6 +48,20 @@ def truth(image, out):
     with open(out, "w", encoding="utf-8") as f:
         json.dump(files, f, ensure_ascii=False)
     print(f"file cần theo dõi: {len(files)}")
+
+
+def log_records(log):
+    """(vị trí, redo, undo, độ dài dữ liệu) của các bản ghi trông hợp lệ."""
+    at = 0
+    while at + 88 <= len(log):
+        lsn = struct.unpack_from("<Q", log, at)[0]
+        length, _, kind = struct.unpack_from("<IIi", log, at + 24)
+        redo, undo = struct.unpack_from("<HH", log, at + 48)
+        if lsn and kind == 1 and 40 <= length <= 65536 and redo <= 0x25 and undo <= 0x25:
+            yield at, redo, undo, length
+            at += 88
+        else:
+            at += 8
 
 
 def analyze(image, listing):
@@ -87,6 +108,26 @@ def analyze(image, listing):
     used = sum(1 for at in range(0, len(raw_log), 4096) if raw_log[at:at + 4] == b"RCRD")
     print(f"$LogFile {len(raw_log) >> 20} MiB, trang đã dùng {used * 4 >> 10} MiB")
     print("mọi file đã xoá:", dict(total))
+    records = list(log_records(log))
+    starts = [r[0] for r in records]
+    holder = collections.Counter()
+    for t in files.values():
+        needle = bytes.fromhex(t["runs"])
+        for at in [x for x in range_find(log, needle)][:3]:
+            i = bisect.bisect_right(starts, at) - 1
+            if i >= 0 and at < starts[i] + 48 + records[i][3]:
+                holder["redo 0x%02x undo 0x%02x" % records[i][1:3]] += 1
+            else:
+                holder["không rõ bản ghi"] += 1
+    print("vị trí dữ liệu nằm trong bản ghi:", dict(holder.most_common(6)))
+    ops = collections.Counter("0x%02x/0x%02x" % r[1:3] for r in records)
+    print(f"số bản ghi nhật ký: {len(records)}; nhiều nhất:", dict(ops.most_common(8)))
+    print("xoá attribute (0x06 redo):", sum(r[1] == 6 for r in records),
+          "giải phóng record (0x03 redo):", sum(r[1] == 3 for r in records),
+          "cập nhật run (0x09 redo):", sum(r[1] == 9 for r in records))
+    lsns = [struct.unpack_from("<Q", log, x)[0] for x in starts]
+    if lsns:
+        print("LSN nhỏ nhất / lớn nhất:", min(lsns), max(lsns))
     print("chỉ file mà MFT record đã mất:", dict(gone))
 
 
