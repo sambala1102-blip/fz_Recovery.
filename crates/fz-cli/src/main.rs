@@ -429,7 +429,7 @@ fn files(path: &str, at: Location, list: Lister, output: Option<&Path>) -> Resul
                 item.status,
                 &item.path,
                 item.note,
-                (times_of(catalog, item.content_record), None),
+                (times_of(catalog, item.content_record), item.deleted_at),
                 || {
                     let out = output.unwrap_or(Path::new(""));
                     fz_recovery::write_file(volume, catalog, &target, out)

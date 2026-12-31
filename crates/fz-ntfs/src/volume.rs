@@ -255,6 +255,39 @@ impl<'a> Volume<'a> {
         }
     }
 
+    /// Chỉ đọc những phần đã cấp phát của một stream thưa, theo từng khối là bội của
+    /// 4 KiB. Đoạn không đọc được thì bỏ qua. Dừng ở `limit` byte.
+    pub fn read_allocated(&self, data: &Data, limit: u64, visit: &mut dyn FnMut(&[u8])) {
+        let Data::Mapped { runs, .. } = data else {
+            if let Data::Resident(v) = data {
+                visit(v);
+            }
+            return;
+        };
+        let cluster = u64::from(self.boot.cluster_size);
+        let mut buf = vec![0u8; CHUNK as usize];
+        let mut left = limit;
+        for run in runs.iter().filter(|r| r.lcn.is_some()) {
+            let start = run.vcn.saturating_mul(cluster);
+            let bytes = run.clusters.saturating_mul(cluster);
+            let mut done = 0u64;
+            while done < bytes && left > 0 {
+                let n = CHUNK.min(bytes.saturating_sub(done)).min(left);
+                let Some(part) = buf.get_mut(..n as usize) else {
+                    return;
+                };
+                if self
+                    .read_mapped(runs, start.saturating_add(done), part)
+                    .is_ok()
+                {
+                    visit(part);
+                }
+                done = done.saturating_add(n);
+                left = left.saturating_sub(n);
+            }
+        }
+    }
+
     /// Ghi nội dung ra `out`. Phần sau initialized size được ghi là 0 như NTFS.
     pub fn copy_data(&self, data: &Data, out: &mut dyn Write) -> Result<()> {
         match data {

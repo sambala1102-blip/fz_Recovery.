@@ -7,4 +7,5 @@ pub mod lznt1;
 pub mod name;
 pub mod record;
 pub mod runs;
+pub mod usn;
 pub mod volume;
