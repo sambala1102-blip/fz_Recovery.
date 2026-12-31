@@ -166,9 +166,17 @@ def analyze(before, after, listing, report):
 
     # fz hiện tại
     with open(report, encoding="utf-8-sig") as f:
-        got = {r["original_path"] for r in csv.DictReader(f)}
+        rows = list(csv.DictReader(f))
+    got = {r["original_path"] for r in rows}
     right = [p for p in truth if p in got]
-    print(f"fz hiện tại đúng đường dẫn: {len(right)}/{len(truth)}")
+    timed = {r["original_path"] for r in rows if r["deleted_utc"]}
+    print(f"fz hiện tại đúng đường dẫn: {len(right)}/{len(truth)}, có thời điểm xoá: "
+          f"{sum(p in timed for p in truth)}")
+    # Đường dẫn trong thư mục đã xoá nhưng không phải file thật nào: báo sai.
+    tops = tuple({p.split("\\")[0] + "\\" for p in files})
+    false = sorted(p for p in got if p.startswith(tops) and p not in files)
+    leaked = sum("$Deleted" in p for p in got)
+    print(f"đường dẫn sai trong các thư mục đã xoá: {len(false)} {false[:3]}; còn $Deleted: {leaked}")
 
     # MFT
     state = collections.Counter()
