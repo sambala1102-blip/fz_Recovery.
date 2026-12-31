@@ -5,6 +5,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use fz_core::Status;
 use fz_ntfs::catalog::{Bitmap, Catalog, Entry};
 use fz_ntfs::index::{self, IndexEntry};
+use fz_ntfs::logfile::{self, Removed};
 use fz_ntfs::name::{record_number, sequence, FileName};
 use fz_ntfs::record::{ATTR_INDEX_ALLOCATION, ATTR_INDEX_ROOT};
 use fz_ntfs::usn::{self, UsnRecord};
@@ -65,7 +66,8 @@ pub struct DeletedFile {
     pub note: &'static str,
 }
 
-/// Tên cũ của thư mục mà MFT record không còn giữ: từ index thư mục và `$UsnJrnl`.
+/// Tên cũ của thư mục mà MFT record không còn giữ: từ index thư mục, `$LogFile`
+/// và `$UsnJrnl`.
 #[derive(Default)]
 struct History {
     /// Record của `$Extend\$Deleted`: nơi Windows đổi tên tạm rồi mới xoá.
@@ -75,7 +77,12 @@ struct History {
 }
 
 impl History {
-    fn new(catalog: &Catalog, indexed: &[(u64, IndexEntry)], journal: &[UsnRecord]) -> Self {
+    fn new(
+        catalog: &Catalog,
+        indexed: &[(u64, IndexEntry)],
+        removed: &[Removed],
+        journal: &[UsnRecord],
+    ) -> Self {
         let deleted: HashSet<u64> = catalog
             .entries
             .values()
@@ -110,7 +117,12 @@ impl History {
             .into_iter()
             .filter_map(|(reference, value)| Some((reference, value?)))
             .collect();
-        // Nhật ký theo thứ tự thời gian: tên mới nhất thắng.
+        // Hai nhật ký theo thứ tự thời gian: tên mới nhất thắng, `$UsnJrnl` sau cùng.
+        for r in removed {
+            if r.is_directory && !deleted.contains(&record_number(r.parent)) {
+                dirs.insert(r.reference, (r.parent, r.name.clone()));
+            }
+        }
         for r in journal {
             if r.attributes & usn::ATTRIBUTE_DIRECTORY != 0
                 && !deleted.contains(&record_number(r.parent))
@@ -285,7 +297,8 @@ pub fn scan(volume: &Volume, catalog: &Catalog, bitmap: &Bitmap) -> Vec<DeletedF
         .collect();
     let lost_names = names_for_nameless(catalog, &indexed);
     let journal = usn::read(volume, catalog);
-    let history = History::new(catalog, &indexed, &journal);
+    let removed = logfile::read(volume);
+    let history = History::new(catalog, &indexed, &removed, &journal);
     // Lần cuối nhật ký thấy từng file: nơi nằm trước khi xoá, và thời điểm xoá.
     let mut logged: HashMap<u64, Logged> = HashMap::new();
     for r in &journal {
@@ -371,7 +384,7 @@ pub fn scan(volume: &Volume, catalog: &Catalog, bitmap: &Bitmap) -> Vec<DeletedF
         });
     }
 
-    // File đã xoá mà record đã thuộc về file khác: nhật ký có thể vẫn còn tên.
+    // File đã xoá mà record đã thuộc về file khác: hai nhật ký có thể vẫn còn tên.
     let mut listed: HashMap<String, usize> = files
         .iter()
         .enumerate()
@@ -413,6 +426,44 @@ pub fn scan(volume: &Volume, catalog: &Catalog, bitmap: &Bitmap) -> Vec<DeletedF
             content_record: None,
             deleted_at: Some(*time),
             note: "chỉ còn tên trong $UsnJrnl (record đã bị dùng lại)",
+        });
+    }
+    // Tên cuối cùng của mỗi file theo `$LogFile`; có cả kích thước.
+    let mut last: HashMap<u64, &Removed> = HashMap::new();
+    for r in &removed {
+        if !r.is_directory && !history.deleted.contains(&record_number(r.parent)) {
+            last.insert(r.reference, r);
+        }
+    }
+    let mut references: Vec<u64> = last.keys().copied().collect();
+    references.sort_unstable();
+    for r in references.iter().filter_map(|n| last.get(n)) {
+        if record_number(r.reference) < FIRST_USER_RECORD
+            || same_file(catalog, r.reference)
+            || known.contains(&(record_number(r.parent), r.name.clone()))
+        {
+            continue;
+        }
+        let (path, path_complete) = path_of(catalog, &history, r.parent, &r.name);
+        if path.starts_with("$Extend\\") {
+            continue;
+        }
+        if let Some(&i) = listed.get(&path) {
+            // Đã có từ `$UsnJrnl`: bổ sung kích thước.
+            if let Some(file) = files.get_mut(i).filter(|f| f.content_record.is_none()) {
+                file.size = file.size.or(Some(r.size));
+            }
+            continue;
+        }
+        listed.insert(path.clone(), files.len());
+        files.push(DeletedFile {
+            status: Status::MetadataOnly,
+            path,
+            path_complete,
+            size: Some(r.size),
+            content_record: None,
+            deleted_at: None,
+            note: "chỉ còn tên trong $LogFile (record đã bị dùng lại)",
         });
     }
     files
@@ -502,12 +553,12 @@ mod tests {
         let (_, mut old) = entry(at(39, 1), "Năm 2025");
         old.is_directory = true;
         old.file_name.parent = at(40, 1);
-        let history = History::new(&catalog, &[(40, old)], &[]);
+        let history = History::new(&catalog, &[(40, old)], &[], &[]);
         assert_eq!(
             path_of(&catalog, &history, at(39, 1), "a.txt"),
             ("Tài liệu\\Năm 2025\\a.txt".to_string(), true)
         );
-        let empty = History::new(&catalog, &[], &[]);
+        let empty = History::new(&catalog, &[], &[], &[]);
         assert_eq!(
             path_of(&catalog, &empty, at(39, 1), "a.txt"),
             ("$Orphan\\a.txt".to_string(), false)
