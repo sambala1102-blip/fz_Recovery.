@@ -172,9 +172,87 @@ pub fn read_table(source: &dyn StorageReader) -> Vec<Partition> {
                 };
             }
             (Ok(p), Err(_)) => return p,
-            (Err(_), Ok(b)) => return b,
+            (Err(_), Ok(b)) => {
+                // Đĩa đổi từ GPT sang MBR có thể còn sót bảng GPT dự phòng ở cuối:
+                // MBR có phân vùng thật thì MBR mới là bảng đang dùng.
+                let current = mbr(source, 512);
+                return if current.is_empty() { b } else { current };
+            }
             (Err(_), Err(_)) => {}
         }
     }
     mbr(source, 512)
+}
+
+/// Mọi mục của mọi bảng đọc được, kể cả bảng có thể đã cũ. Dùng để tìm volume:
+/// nơi gọi phải kiểm tra boot sector tại từng offset.
+pub fn read_all(source: &dyn StorageReader, sector_size: u64) -> Vec<Partition> {
+    let mut found = mbr(source, sector_size);
+    found.extend(gpt_at(source, sector_size, sector_size, "GPT").unwrap_or_default());
+    if let Some(at) = source.len().checked_sub(sector_size) {
+        found.extend(gpt_at(source, at, sector_size, "GPT-backup").unwrap_or_default());
+    }
+    found
+}
+
+#[cfg(test)]
+#[allow(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
+mod stale_gpt_tests {
+    use super::*;
+
+    struct Memory(Vec<u8>);
+    impl StorageReader for Memory {
+        fn len(&self) -> u64 {
+            self.0.len() as u64
+        }
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+            let data = usize::try_from(offset)
+                .ok()
+                .and_then(|at| self.0.get(at..))
+                .unwrap_or(&[]);
+            let n = data.len().min(buf.len());
+            buf[..n].copy_from_slice(&data[..n]);
+            Ok(n)
+        }
+    }
+
+    /// MBR đang dùng (phân vùng tại LBA 64) và bảng GPT dự phòng cũ ở cuối đĩa.
+    fn disk() -> Memory {
+        let mut d = vec![0u8; 1 << 20];
+        d[450] = 7;
+        d[454..458].copy_from_slice(&64u32.to_le_bytes());
+        d[458..462].copy_from_slice(&128u32.to_le_bytes());
+        d[510..512].copy_from_slice(&[0x55, 0xAA]);
+        let last = (d.len() / 512 - 1) as u64;
+        let mut table = vec![0u8; 128 * 128];
+        table[..16].fill(0x11);
+        table[32..40].copy_from_slice(&1000u64.to_le_bytes());
+        table[40..48].copy_from_slice(&1100u64.to_le_bytes());
+        let at = (last - 32) as usize * 512;
+        d[at..at + table.len()].copy_from_slice(&table);
+        let mut h = [0u8; 92];
+        h[..8].copy_from_slice(b"EFI PART");
+        h[12..16].copy_from_slice(&92u32.to_le_bytes());
+        h[72..80].copy_from_slice(&(last - 32).to_le_bytes());
+        h[80..84].copy_from_slice(&128u32.to_le_bytes());
+        h[84..88].copy_from_slice(&128u32.to_le_bytes());
+        h[88..92].copy_from_slice(&crc32(&table).to_le_bytes());
+        let crc = crc32(&h);
+        h[16..20].copy_from_slice(&crc.to_le_bytes());
+        let at = last as usize * 512;
+        d[at..at + 92].copy_from_slice(&h);
+        Memory(d)
+    }
+
+    #[test]
+    fn stale_backup_gpt_does_not_hide_the_mbr() {
+        let starts: Vec<(&str, u64)> = read_table(&disk())
+            .iter()
+            .map(|p| (p.scheme, p.start))
+            .collect();
+        assert_eq!(starts, [("MBR", 64 * 512)]);
+        // Tìm volume vẫn xét cả hai.
+        let all: Vec<u64> = read_all(&disk(), 512).iter().map(|p| p.start).collect();
+        assert_eq!(all, [64 * 512, 1000 * 512]);
+    }
 }

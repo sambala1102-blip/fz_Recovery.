@@ -98,26 +98,54 @@ struct Found {
     note: &'static str,
 }
 
-fn boot_name(source: &dyn StorageReader, start: u64) -> Option<[u8; 8]> {
+fn boot_name(source: &dyn StorageReader, start: u64) -> FzResult<[u8; 8]> {
     let mut sector = [0u8; 512];
-    source.read_exact_at(start, &mut sector).ok()?;
-    sector.get(3..11)?.try_into().ok()
+    source.read_exact_at(start, &mut sector)?;
+    let mut name = [0u8; 8];
+    for (to, from) in name.iter_mut().zip(sector.iter().skip(3)) {
+        *to = *from;
+    }
+    Ok(name)
 }
 
-/// Volume NTFS theo bảng phân vùng hiện tại (hoặc cả đĩa không chia vùng).
-fn volumes(source: &dyn StorageReader) -> (Vec<(u64, u64)>, bool) {
-    let mut starts: Vec<(u64, u64)> = fz_partition::read_table(source)
-        .iter()
-        .map(|p| (p.start, p.size))
-        .collect();
-    starts.push((0, source.len()));
-    starts.sort_unstable();
+struct Volumes {
+    /// (offset, kích thước) của các volume NTFS.
+    ntfs: Vec<(u64, u64)>,
+    bitlocker: bool,
+    /// Mỗi offset đã xét và thấy gì ở đó; in ra khi không tìm được volume.
+    checked: Vec<String>,
+}
+
+/// Volume NTFS theo mọi bảng phân vùng đọc được (hoặc cả đĩa không chia vùng).
+fn volumes(source: &dyn StorageReader, sector_size: u64) -> Volumes {
+    let table = fz_partition::read_all(source, sector_size);
+    let mut starts: Vec<(u64, u64, &str)> =
+        table.iter().map(|p| (p.start, p.size, p.scheme)).collect();
+    starts.push((0, source.len(), "đầu đĩa"));
+    starts.sort_by_key(|p| p.0);
     starts.dedup_by_key(|p| p.0);
-    let bitlocker = starts
-        .iter()
-        .any(|p| boot_name(source, p.0) == Some(*b"-FVE-FS-"));
-    starts.retain(|p| boot_name(source, p.0) == Some(*b"NTFS    "));
-    (starts, bitlocker)
+    let mut found = Volumes {
+        ntfs: Vec::new(),
+        bitlocker: false,
+        checked: Vec::new(),
+    };
+    for (start, size, scheme) in starts {
+        let what = match boot_name(source, start) {
+            Ok(name) => {
+                if name == *b"NTFS    " {
+                    found.ntfs.push((start, size));
+                }
+                found.bitlocker |= name == *b"-FVE-FS-";
+                format!("\"{}\"", name.escape_ascii())
+            }
+            Err(e) => format!("KHÔNG ĐỌC ĐƯỢC: {e}"),
+        };
+        found.checked.push(format!(
+            "{scheme}: offset {start}, {} byte, boot sector: {what}",
+            size
+        ));
+    }
+    found
 }
 
 fn file_hash(path: &Path) -> Option<String> {
@@ -200,7 +228,11 @@ impl<R: BufRead, W: Write> App<'_, R, W> {
             }
         };
         let source = CachedReader::new(Borrowed(device.as_ref()));
-        let (list, bitlocker) = volumes(&source);
+        let Volumes {
+            ntfs: list,
+            bitlocker,
+            checked,
+        } = volumes(&source, u64::from(drive.logical_sector));
         if bitlocker {
             writeln!(self.out, "Có phân vùng BitLocker: chưa hỗ trợ.")?;
         }
@@ -208,8 +240,12 @@ impl<R: BufRead, W: Write> App<'_, R, W> {
             writeln!(
                 self.out,
                 "Không thấy volume NTFS nào theo bảng phân vùng. (FAT32 và exFAT chưa hỗ trợ; \
-                 ổ bị format hay mất phân vùng cần chức năng khác.)"
+                 ổ bị format hay mất phân vùng cần chức năng khác.)\nĐã xét:"
             )?;
+            for line in &checked {
+                writeln!(self.out, "  {line}")?;
+            }
+            writeln!(self.out, "Hãy chụp màn hình phần này để báo lỗi.")?;
             return Ok(());
         }
         for (i, (start, size)) in list.iter().enumerate() {
