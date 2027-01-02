@@ -2,9 +2,10 @@
 
 pub mod index_file;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use fz_core::{Evidence, Mapping, Metadata, PathState, Status};
+use fz_metadata_recovery::DeletedFile;
 use fz_ntfs::catalog::{Bitmap, Catalog, Entry};
 use fz_ntfs::name::record_number;
 use fz_ntfs::volume::Volume;
@@ -56,6 +57,76 @@ fn read_index(volume: &Volume, catalog: &Catalog, number: u64) -> Option<IndexIn
     let mut bytes = Vec::new();
     volume.copy_data(&data, &mut bytes).ok()?;
     index_file::parse(&bytes).ok()
+}
+
+/// Một $I đọc được: nó nằm ở đâu và trỏ tới $R tên gì.
+struct Bin {
+    /// Thư mục chứa $I, từ gốc volume (`$Recycle.Bin`, SID).
+    folder: Vec<String>,
+    /// Phần tên sau `$I`.
+    suffix: String,
+    info: IndexInfo,
+    index_record: u64,
+}
+
+/// Thư mục `$R` (hoặc thư mục con) mà MFT record đã bị dùng lại thì không còn là cha
+/// của file nào trong catalog. Quét file đã xoá vẫn dựng lại được tên nó từ index và
+/// nhật ký: nhận những file đó theo đường dẫn.
+fn attach(items: &mut Vec<Item>, bins: &[Bin], files: Vec<DeletedFile>) {
+    let key = |folder: &[&str], name: &str| format!("{}\\{name}", folder.join("\\")).to_lowercase();
+    let wanted: HashMap<String, &Bin> = bins
+        .iter()
+        .map(|b| {
+            let folder: Vec<&str> = b.folder.iter().map(String::as_str).collect();
+            (key(&folder, &format!("$R{}", b.suffix)), b)
+        })
+        .collect();
+    let mut records: HashSet<u64> = items.iter().filter_map(|i| i.content_record).collect();
+    let mut found: HashSet<u64> = HashSet::new();
+    let mut added = Vec::new();
+    for file in files {
+        let parts: Vec<&str> = file.path.split('\\').collect();
+        let [bin, sid, root, rest @ ..] = parts.as_slice() else {
+            continue;
+        };
+        let Some(b) = wanted.get(&key(&[bin, sid], root)) else {
+            continue;
+        };
+        if file.content_record.is_some_and(|r| !records.insert(r)) {
+            continue;
+        }
+        let mut item = Item::new(
+            file.status,
+            "thư mục $R không còn nguyên; file tìm lại theo tên thư mục đã dựng lại",
+        );
+        let mut path = b.info.path.clone();
+        for part in rest {
+            path.push('\\');
+            path.push_str(part);
+        }
+        item.evidence = file.evidence;
+        item.evidence.path = PathState::Full;
+        // Chính $R (không phải file bên trong) thì kích thước phải khớp $I.
+        if rest.is_empty() && file.size.is_some_and(|s| s != b.info.size) {
+            item.status = Status::Unverified;
+            item.note = "kích thước $R không khớp $I";
+            item.evidence.may_complete = false;
+        }
+        item.original_path = Some(path);
+        item.info = Some(b.info.clone());
+        item.index_record = Some(b.index_record);
+        item.content_record = file.content_record;
+        item.deleted = true;
+        found.insert(b.index_record);
+        added.push(item);
+    }
+    // Bỏ mục "không còn $R" của những $I vừa tìm được nội dung.
+    items.retain(|i| {
+        i.content_record.is_some()
+            || i.status != Status::MetadataOnly
+            || i.index_record.is_none_or(|r| !found.contains(&r))
+    });
+    items.append(&mut added);
 }
 
 pub fn scan(volume: &Volume, catalog: &Catalog, bitmap: &Bitmap) -> Vec<Item> {
@@ -116,7 +187,19 @@ pub fn scan(volume: &Volume, catalog: &Catalog, bitmap: &Bitmap) -> Vec<Item> {
         }
     }
 
-    for pair in pairs.into_values() {
+    let mut bins = Vec::new();
+    for ((_, suffix), pair) in pairs {
+        for (i, info) in &pair.index {
+            if let Some(mut folder) = catalog.path(i) {
+                folder.pop();
+                bins.push(Bin {
+                    folder,
+                    suffix: suffix.clone(),
+                    info: info.clone(),
+                    index_record: i.number,
+                });
+            }
+        }
         match (pair.index.as_slice(), pair.content.as_slice()) {
             ([(i, info)], [r]) => {
                 if r.is_directory {
@@ -174,6 +257,10 @@ pub fn scan(volume: &Volume, catalog: &Catalog, bitmap: &Bitmap) -> Vec<Item> {
             }
         }
     }
+    if !bins.is_empty() {
+        let files = fz_metadata_recovery::scan(volume, catalog, bitmap);
+        attach(&mut items, &bins, files);
+    }
     items
 }
 
@@ -230,5 +317,57 @@ fn expand(
                 items.push(item);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(path: &str, record: u64) -> DeletedFile {
+        DeletedFile {
+            status: Status::Unverified,
+            path: path.into(),
+            path_complete: true,
+            size: Some(10),
+            content_record: Some(record),
+            evidence: Evidence::default(),
+            deleted_at: None,
+            note: "",
+        }
+    }
+
+    #[test]
+    fn files_of_a_rebuilt_r_folder_get_their_original_path() {
+        let info = IndexInfo {
+            path: "C:\\Dự án".into(),
+            version: 2,
+            size: 20,
+            deleted: 0,
+        };
+        let bins = [Bin {
+            folder: vec!["$Recycle.Bin".into(), "S-1".into()],
+            suffix: "abc123".into(),
+            info,
+            index_record: 50,
+        }];
+        let mut placeholder = Item::new(Status::MetadataOnly, "không còn $R");
+        placeholder.index_record = Some(50);
+        let mut items = vec![placeholder];
+        attach(
+            &mut items,
+            &bins,
+            vec![
+                file("$Recycle.Bin\\S-1\\$RABC123\\con\\a.txt", 60),
+                file("$Recycle.Bin\\S-2\\$RABC123\\b.txt", 61),
+                file("Users\\c.txt", 62),
+            ],
+        );
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            items[0].original_path.as_deref(),
+            Some("C:\\Dự án\\con\\a.txt")
+        );
+        assert_eq!(items[0].content_record, Some(60));
     }
 }

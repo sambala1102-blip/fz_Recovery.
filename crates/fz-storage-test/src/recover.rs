@@ -117,6 +117,8 @@ struct Job {
     image_of: Option<String>,
     /// Đĩa tuyệt đối không được ghi lên.
     protected: Vec<u32>,
+    /// Ký tự ổ nằm trên đĩa nguồn, để báo trước cho người dùng.
+    source_volumes: String,
     details: String,
     conditions: Vec<String>,
     /// Phần đuôi của tên báo cáo.
@@ -241,6 +243,13 @@ impl<R: BufRead, W: Write> App<'_, R, W> {
             sector: u64::from(drive.logical_sector),
             image_of: None,
             protected: vec![drive.number],
+            source_volumes: drive
+                .mounts
+                .iter()
+                .filter(|m| !m.starts_with('('))
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" "),
             details: crate::details(&drive),
             conditions: vec![
                 format!(
@@ -332,6 +341,7 @@ impl<R: BufRead, W: Write> App<'_, R, W> {
         let job = Job {
             sector,
             image_of: Some(id.serial.clone()),
+            source_volumes: String::new(),
             protected,
             details: about,
             conditions: vec![format!(
@@ -453,6 +463,7 @@ impl<R: BufRead, W: Write> App<'_, R, W> {
         let Job {
             mut protected,
             image_of,
+            source_volumes,
             details,
             conditions,
             name,
@@ -562,6 +573,16 @@ impl<R: BufRead, W: Write> App<'_, R, W> {
             }
         }
         if !found.is_empty() {
+            writeln!(
+                self.out,
+                "\nMuốn lưu file: gõ đường dẫn một thư mục mới trên ĐĨA KHÁC (USB, ổ gắn ngoài), ví dụ F:\\cuu."
+            )?;
+            if !source_volumes.is_empty() {
+                writeln!(
+                    self.out,
+                    "Các ổ sau nằm trên đĩa nguồn nên không dùng được: {source_volumes}"
+                )?;
+            }
             if let Some(output) = self.output_folder(&protected)? {
                 self.write_out(
                     (&volume, &catalog),
