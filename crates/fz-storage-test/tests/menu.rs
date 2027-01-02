@@ -288,7 +288,7 @@ fn report_folder_on_source_is_refused() {
 
 #[test]
 fn image_keeps_bad_sector_out_and_is_used_for_recovery() {
-    let base = folder("image");
+    let base = folder("image-bad-sector");
     let reports = base.join("bc");
     let image = base.join("anh").join("usb.img");
     let host = FakeHost {
