@@ -22,6 +22,8 @@ struct Faulty {
     gone: AtomicBool,
     /// Tự "rút" khi đọc chạm tới LBA này.
     unplug_at: Option<u64>,
+    /// (bỏ qua bao nhiêu lệnh, lỗi bao nhiêu lệnh, mã lỗi): mất kết nối rồi tự có lại.
+    outage: Mutex<Option<(u32, u32, i32)>>,
 }
 
 impl Faulty {
@@ -41,6 +43,7 @@ impl Faulty {
             bad: Mutex::new(bad.iter().copied().collect()),
             gone: AtomicBool::new(false),
             unplug_at: None,
+            outage: Mutex::new(None),
         }
     }
 
@@ -61,6 +64,14 @@ impl StorageReader for Faulty {
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        if let Some((skip, fail, code)) = self.outage.lock().unwrap().as_mut() {
+            if *skip > 0 {
+                *skip -= 1;
+            } else if *fail > 0 {
+                *fail -= 1;
+                return Err(Error::Io(std::io::Error::from_raw_os_error(*code)));
+            }
+        }
         let first = offset / self.sector;
         let last = (offset + buf.len() as u64).div_ceil(self.sector);
         if self.unplug_at.is_some_and(|at| first <= at && last > at) {
@@ -275,4 +286,24 @@ fn map_ranges_merge_and_split() {
     assert_eq!(map.readable_end(15), None);
     map.set(0, 100, State::Good);
     assert_eq!(map.ranges(), [(0, 100, State::Good)]);
+}
+
+#[test]
+fn short_outage_is_not_recorded_as_bad_sectors() {
+    // 1167: thiết bị không còn kết nối. 31: lỗi chung, chỉ phát hiện được khi hỏi lại.
+    for code in [1167, 31] {
+        for skip in [12, 14] {
+            let dir = folder(&format!("outage-{code}-{skip}"));
+            let dest = dir.join("a.img");
+            let source = Faulty::new(512, &[]);
+            // `skip` đủ lớn để qua phần lấy mẫu; đợt lỗi ngắn rồi nguồn trở lại.
+            *source.outage.lock().unwrap() = Some((skip, 40, code));
+            assert!(run(&source, &dest).is_err(), "mã {code}, sau {skip} lệnh");
+            let (_, map) = load_map(&dest).unwrap();
+            assert_eq!(map.count(State::Failed), 0);
+            *source.outage.lock().unwrap() = None;
+            let done = run(&source, &dest).unwrap();
+            assert_eq!((done.failed, done.not_read), (0, 0));
+        }
+    }
 }

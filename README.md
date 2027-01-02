@@ -80,7 +80,8 @@ hộp USB-SATA, đĩa sector 4096 thật, rút thiết bị thật khi đang đ�
 
 1. Mục 12: chọn đĩa nguồn, nhập đường dẫn file ảnh trên **ổ khác** (ví dụ `E:\anh\usb.img`), gõ `c`.
    Ổ đích phải trống ít nhất bằng cả đĩa nguồn; FAT32 không chứa được file từ 4 GB.
-2. Cạnh file ảnh có file `.fzmap` ghi trạng thái từng vùng. Giữ hai file đi cùng nhau.
+2. Cạnh file ảnh có file `.fzmap` ghi trạng thái từng vùng. Giữ hai file đi cùng nhau, đổi tên thì đổi cả hai:
+   thiếu `.fzmap` thì `fz.exe` coi file là ảnh thường và đọc vùng chưa chép được như số 0.
 3. Ctrl+C để dừng; chạy lại mục 12 với đúng đĩa và đúng đường dẫn để làm tiếp. Lúc tiếp tục, chương trình
    đối chiếu lại toàn bộ phần đã chép nên sẽ im lặng một lúc trước khi tiến độ chạy tiếp.
 4. Mục 13: nhập đường dẫn file ảnh, rồi làm như mục 11. Vùng không đọc được không bị coi là số 0:

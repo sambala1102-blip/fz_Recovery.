@@ -348,3 +348,51 @@ fn image_menu_needs_a_sector_map() {
     );
     assert!(out.contains("cần file ảnh kèm file .fzmap"), "{out}");
 }
+
+#[test]
+fn unknown_source_disk_must_be_named_or_declared_removed() {
+    let base = folder("image-unknown");
+    let image = base.join("a.img");
+    // Đĩa tạo ảnh có serial và model mà lúc phục hồi không đĩa nào trùng.
+    let id = fz_imaging::Identity {
+        length: SIZE as u64,
+        sector: 512,
+        physical_sector: 512,
+        model: "Khác".into(),
+        serial: "KHAC".into(),
+    };
+    std::fs::create_dir_all(&base).unwrap();
+    let source = Opened(
+        AlignedReader::new(Fake {
+            data: data(),
+            bad: None,
+            unplug: None,
+            gone: Rc::default(),
+        })
+        .unwrap(),
+    );
+    fz_imaging::create(&source, &id, &image, &Default::default(), &mut |_, _| true).unwrap();
+    let path = image.display();
+
+    let guarded = base.join("tren-nguon");
+    let out = run(
+        &FakeHost::default(),
+        &format!("13\n{path}\n\n0\n"),
+        &guarded,
+    );
+    assert!(out.contains("gõ THAO"), "{out}");
+    assert!(!out.contains("Thùng rác (kể cả"), "{out}");
+    // Chỉ ra đĩa 1 là đĩa gốc: báo cáo trên đĩa đó bị từ chối.
+    let out = run(
+        &FakeHost::default(),
+        &format!("13\n{path}\n1\n1\n\n\n0\n"),
+        &guarded,
+    );
+    assert!(out.contains("chính đĩa nguồn"), "{out}");
+    let out = run(
+        &FakeHost::default(),
+        &format!("13\n{path}\nTHAO\n1\n\n0\n"),
+        &base.join("bc"),
+    );
+    assert!(out.contains("Không thấy volume NTFS"), "{out}");
+}

@@ -53,6 +53,7 @@ impl Outcome {
         };
         match self.matches_original {
             Some(true) => "khớp SHA-256 bản gốc".into(),
+            _ if !w.lost.is_empty() => "có vùng không đọc được (đã ghi 0)".into(),
             _ if w.all_zero => "nội dung toàn số 0 (nghi đã TRIM)".into(),
             _ if w.zero_blocks > 0 => format!(
                 "có {}/{} khối 4 KB toàn số 0 (nghi mất một phần)",
@@ -112,6 +113,8 @@ fn boot_name(source: &dyn StorageReader, start: u64) -> FzResult<[u8; 8]> {
 /// Những gì khác nhau giữa quét thiết bị và quét ảnh đĩa.
 struct Job {
     sector: u64,
+    /// Serial của đĩa gốc khi nguồn là ảnh, để dò lại trước lúc ghi.
+    image_of: Option<String>,
     /// Đĩa tuyệt đối không được ghi lên.
     protected: Vec<u32>,
     details: String,
@@ -236,6 +239,7 @@ impl<R: BufRead, W: Write> App<'_, R, W> {
         let trim = self.host.trim_state(&drive);
         let job = Job {
             sector: u64::from(drive.logical_sector),
+            image_of: None,
             protected: vec![drive.number],
             details: crate::details(&drive),
             conditions: vec![
@@ -302,28 +306,9 @@ impl<R: BufRead, W: Write> App<'_, R, W> {
                 return Ok(());
             }
         };
-        // Đĩa gốc có thể vẫn đang cắm: không ghi gì lên đó. Đầu đọc USB khác có thể
-        // báo serial khác; khi không đĩa nào trùng serial thì giữ nguyên mọi đĩa
-        // cùng model và dung lượng.
-        let list = match self.host.drives() {
-            Ok(list) => list,
-            Err(e) => {
-                writeln!(self.out, "Không liệt kê được đĩa nên không tiếp tục: {e}")?;
-                return Ok(());
-            }
+        let Some(protected) = self.source_disks(&id)? else {
+            return Ok(());
         };
-        let mut protected: Vec<u32> = list
-            .iter()
-            .filter(|d| d.identity == id.serial)
-            .map(|d| d.number)
-            .collect();
-        if protected.is_empty() {
-            protected = list
-                .iter()
-                .filter(|d| d.size == id.length && d.model == id.model)
-                .map(|d| d.number)
-                .collect();
-        }
         let sector = u64::from(id.sector);
         let missing = map
             .count(fz_imaging::State::Failed)
@@ -346,6 +331,7 @@ impl<R: BufRead, W: Write> App<'_, R, W> {
         };
         let job = Job {
             sector,
+            image_of: Some(id.serial.clone()),
             protected,
             details: about,
             conditions: vec![format!(
@@ -358,6 +344,60 @@ impl<R: BufRead, W: Write> App<'_, R, W> {
         };
         let source = CachedReader::new(image);
         self.analyse(&source, job, &|| true)
+    }
+
+    /// Những đĩa không được ghi lên khi phục hồi từ ảnh của `id`. Không nhận ra đĩa
+    /// gốc thì người dùng phải chỉ ra, hoặc xác nhận đã tháo. `None`: không tiếp tục.
+    fn source_disks(&mut self, id: &fz_imaging::Identity) -> io::Result<Option<Vec<u32>>> {
+        let list = match self.host.drives() {
+            Ok(list) => list,
+            Err(e) => {
+                writeln!(self.out, "Không liệt kê được đĩa nên không tiếp tục: {e}")?;
+                return Ok(None);
+            }
+        };
+        let same_serial: Vec<u32> = list
+            .iter()
+            .filter(|d| d.identity == id.serial)
+            .map(|d| d.number)
+            .collect();
+        if !same_serial.is_empty() {
+            return Ok(Some(same_serial));
+        }
+        writeln!(
+            self.out,
+            "Không thấy đĩa nào có serial của đĩa gốc. Đầu đọc khác có thể báo serial khác."
+        )?;
+        for d in &list {
+            writeln!(self.out, "  {}", line(d))?;
+        }
+        let Some(text) =
+            self.ask("Đĩa gốc còn cắm thì gõ số đĩa của nó; đã tháo thì gõ THAO (Enter để huỷ): ")?
+        else {
+            return Ok(None);
+        };
+        // Đĩa cùng model và dung lượng vẫn được giữ, dù người dùng trả lời thế nào.
+        let mut protected: Vec<u32> = list
+            .iter()
+            .filter(|d| d.size == id.length && d.model == id.model)
+            .map(|d| d.number)
+            .collect();
+        if matches!(text.as_str(), "THAO" | "thao") {
+            // Số không thuộc đĩa nào: `check_output` vẫn chạy, nên đường dẫn mạng và
+            // đích không xác định được vẫn bị từ chối.
+            protected.push(u32::MAX);
+        } else {
+            let chosen = text
+                .parse::<u32>()
+                .ok()
+                .filter(|n| list.iter().any(|d| d.number == *n));
+            let Some(number) = chosen else {
+                writeln!(self.out, "Đã huỷ.")?;
+                return Ok(None);
+            };
+            protected.push(number);
+        }
+        Ok(Some(protected))
     }
 
     fn analyse(
@@ -411,7 +451,8 @@ impl<R: BufRead, W: Write> App<'_, R, W> {
         };
 
         let Job {
-            protected,
+            mut protected,
+            image_of,
             details,
             conditions,
             name,
@@ -510,6 +551,16 @@ impl<R: BufRead, W: Write> App<'_, R, W> {
         }
 
         let mut outcomes: Vec<Outcome> = found.iter().map(|_| Outcome::default()).collect();
+        // Đĩa gốc có thể vừa được cắm lại trong lúc quét.
+        if let Some(serial) = &image_of {
+            if let Ok(list) = self.host.drives() {
+                protected.extend(
+                    list.iter()
+                        .filter(|d| &d.identity == serial)
+                        .map(|d| d.number),
+                );
+            }
+        }
         if !found.is_empty() {
             if let Some(output) = self.output_folder(&protected)? {
                 self.write_out(
@@ -660,7 +711,7 @@ impl<R: BufRead, W: Write> App<'_, R, W> {
             outcome.written = done;
             if let Some(w) = &outcome.written {
                 written = written.saturating_add(1);
-                if w.all_zero {
+                if w.all_zero && w.lost.is_empty() {
                     zeroed = zeroed.saturating_add(1);
                 }
                 note = format!("{note}; {}", outcome.class());
@@ -713,8 +764,8 @@ impl<R: BufRead, W: Write> App<'_, R, W> {
                 .filter(|f| f.path != "?" && !f.path.starts_with("$Orphan\\record-"))
                 .count(),
             count(&|_| true),
-            count(&|w| w.all_zero),
-            count(&|w| !w.all_zero && w.zero_blocks > 0),
+            count(&|w| w.all_zero && w.lost.is_empty()),
+            count(&|w| w.lost.is_empty() && !w.all_zero && w.zero_blocks > 0),
         ));
         writeln!(self.out, "{}", summary.last().map_or("", String::as_str))?;
         Ok(())
@@ -833,6 +884,10 @@ mod tests {
         assert!(o.class().contains("nghi đã TRIM"));
         o.written = Some(written(false, 1));
         assert!(o.class().contains("1/2"));
+        let mut unread = written(true, 2);
+        unread.lost = vec![(0, 512)];
+        o.written = Some(unread);
+        assert!(o.class().contains("không đọc được"));
         o.matches_original = Some(true);
         assert!(o.class().contains("khớp SHA-256"));
         assert!(same_path("T:\\Dự án\\a.txt", "Dự án/a.txt"));

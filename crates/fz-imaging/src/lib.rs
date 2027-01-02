@@ -415,17 +415,20 @@ pub fn create(
                     let ms = started.elapsed().as_millis();
                     writer.record(lba, count, ms, "X", os_code(&e), 0, "-");
                     let mark = writer.pending.len();
-                    let failed = split(
-                        source,
-                        &mut writer,
-                        &mut map,
-                        (lba, count, per_middle),
-                        part,
-                        options.slow_ms,
-                    )?;
-                    // Có lỗi thì phải chắc nguồn còn đó, nếu không nguồn bị rút
-                    // giữa khối sẽ bị ghi thành sector hỏng.
-                    if failed > 0 && !alive(source, &map, sector, lba) {
+                    let failed = if device_gone(os_code(&e)) {
+                        None
+                    } else {
+                        split(
+                            source,
+                            &mut writer,
+                            &mut map,
+                            (lba, count, per_middle),
+                            part,
+                            options.slow_ms,
+                        )?
+                    };
+                    // Nguồn mất kết nối thì bỏ cả khối, không ghi thành sector hỏng.
+                    if failed.is_none() {
                         writer.pending.truncate(mark);
                         map.set(lba, count, State::NotRead);
                         writer.flush()?;
@@ -490,7 +493,7 @@ fn split(
     (first, count, per_middle): (u64, u64, u64),
     buf: &mut [u8],
     slow_ms: u128,
-) -> Result<u64> {
+) -> Result<Option<u64>> {
     let sector = writer.sector;
     let mut failed = 0u64;
     let end = first.saturating_add(count);
@@ -501,11 +504,11 @@ fn split(
             .get_mut(..n.saturating_mul(sector) as usize)
             .ok_or(Error::Invalid("vị trí buffer"))?;
         let started = Instant::now();
-        if source
-            .read_exact_at(lba.saturating_mul(sector), part)
-            .is_ok()
-        {
+        let result = source.read_exact_at(lba.saturating_mul(sector), part);
+        if result.is_ok() {
             good(writer, map, lba, part, started, slow_ms)?;
+        } else if result.is_err_and(|e| device_gone(os_code(&e))) {
+            return Ok(None);
         } else {
             for (i, one) in part.chunks_mut(sector as usize).enumerate() {
                 let at = lba.saturating_add(i as u64);
@@ -513,6 +516,11 @@ fn split(
                 match source.read_exact_at(at.saturating_mul(sector), one) {
                     Ok(()) => good(writer, map, at, one, started, slow_ms)?,
                     Err(e) => {
+                        // Hỏi lại ngay: nguồn mất giữa chừng rồi trở lại trước
+                        // khi xong khối thì kiểm một lần ở cuối sẽ không thấy.
+                        if device_gone(os_code(&e)) || !alive(source, map, sector, first) {
+                            return Ok(None);
+                        }
                         let ms = started.elapsed().as_millis();
                         let code = State::Failed.code();
                         writer.record(at, 1, ms, code, os_code(&e), 0, "-");
@@ -524,7 +532,14 @@ fn split(
         }
         lba = lba.saturating_add(n);
     }
-    Ok(failed)
+    Ok(Some(failed))
+}
+
+/// Mã lỗi Windows nghĩa là thiết bị không còn đó, không phải sector hỏng:
+/// ERROR_NOT_READY, ERROR_DEV_NOT_EXIST, ERROR_NO_SUCH_DEVICE,
+/// ERROR_DEVICE_NOT_CONNECTED.
+fn device_gone(code: i32) -> bool {
+    matches!(code, 21 | 55 | 433 | 1167)
 }
 
 /// Còn đọc được một chỗ nào đó ngoài khối vừa lỗi không.
@@ -688,7 +703,14 @@ impl StorageReader for Source {
 
 /// Mở file nguồn chỉ đọc. Có bản đồ mà bản đồ hỏng hoặc lệch thì từ chối.
 pub fn open(path: impl AsRef<Path>) -> Result<Source> {
-    let path = path.as_ref();
+    // Đi theo link trước, để tìm `.fzmap` cạnh file thật.
+    let real = std::fs::canonicalize(path.as_ref())?;
+    let direct = map_path(path.as_ref()).symlink_metadata().is_ok();
+    let path = if direct {
+        path.as_ref()
+    } else {
+        real.as_path()
+    };
     let image = ImageReader::open(path)?;
     if map_path(path).symlink_metadata().is_err() {
         return Ok(Source::Plain(image));
