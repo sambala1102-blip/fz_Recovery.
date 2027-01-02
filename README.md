@@ -39,7 +39,8 @@ So kết quả: cột `sha256` trong `fz-report.csv` với cột `Hash` trong `g
 
 ## Kiểm tra đọc ổ đĩa vật lý (fz-storage-test.exe)
 
-Mục 1–10 kiểm tra tầng đọc thiết bị. Mục 11 tìm và phục hồi file đã xoá trên volume NTFS. `fz.exe` chưa đọc ổ thật.
+Mục 1–10 kiểm tra tầng đọc thiết bị. Mục 11 tìm và phục hồi file đã xoá trên volume NTFS. Mục 12 tạo ảnh đĩa,
+mục 13 phục hồi từ ảnh đó. `fz.exe` chưa đọc ổ thật.
 
 1. Tải `fz-windows-x64` từ tab Actions, giải nén vào một ổ **không phải** ổ sẽ test.
 2. Chuột phải `fz-storage-test.exe`, chọn **Run as administrator**.
@@ -74,6 +75,19 @@ SSD đang bật TRIM thường trả về file toàn số 0 sau khi Empty. Muố
 
 Đã kiểm chứng: VHD 256 MB trên máy Windows của GitHub. **Chưa xác minh:** SATA, NVMe, USB Flash,
 hộp USB-SATA, đĩa sector 4096 thật, rút thiết bị thật khi đang đọc.
+
+### Tạo ảnh đĩa rồi phục hồi từ ảnh (mục 12, 13)
+
+1. Mục 12: chọn đĩa nguồn, nhập đường dẫn file ảnh trên **ổ khác** (ví dụ `E:\anh\usb.img`), gõ `c`.
+   Ổ đích phải trống ít nhất bằng cả đĩa nguồn; FAT32 không chứa được file từ 4 GB.
+2. Cạnh file ảnh có file `.fzmap` ghi trạng thái từng vùng. Giữ hai file đi cùng nhau.
+3. Ctrl+C để dừng; chạy lại mục 12 với đúng đĩa và đúng đường dẫn để làm tiếp. Lúc tiếp tục, chương trình
+   đối chiếu lại toàn bộ phần đã chép nên sẽ im lặng một lúc trước khi tiến độ chạy tiếp.
+4. Mục 13: nhập đường dẫn file ảnh, rồi làm như mục 11. Vùng không đọc được không bị coi là số 0:
+   file chạm vào vùng đó mang trạng thái `Partial`. `fz.exe` đọc được ảnh kèm `.fzmap` theo cùng quy tắc.
+
+Giới hạn: mỗi sector lỗi chỉ thử một lần, chưa có lượt đọc lại; chưa có thời gian chờ tối đa cho một lệnh
+đọc, nên ổ treo thì chương trình treo theo; ảnh của đĩa đang Online có thể không cùng một thời điểm.
 
 ## Quick format: được gì, mất gì
 Đo trên VHD do Windows format:

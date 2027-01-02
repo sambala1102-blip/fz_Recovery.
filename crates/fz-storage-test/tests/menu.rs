@@ -285,3 +285,66 @@ fn report_folder_on_source_is_refused() {
     assert!(!base.join("tren-nguon").exists());
     assert_eq!(std::fs::read_dir(good).unwrap().count(), 1);
 }
+
+#[test]
+fn image_keeps_bad_sector_out_and_is_used_for_recovery() {
+    let base = folder("image");
+    let reports = base.join("bc");
+    let image = base.join("anh").join("usb.img");
+    let host = FakeHost {
+        bad: Some(1 << 20),
+        ..FakeHost::default()
+    };
+    let out = run(
+        &host,
+        &format!("12\n1\n{}\nc\n0\n", image.display()),
+        &reports,
+    );
+    assert!(out.contains("XONG, CÓ VÙNG KHÔNG ĐỌC ĐƯỢC"), "{out}");
+    assert!(out.contains("Không đọc được: 512 byte"), "{out}");
+    let mut expected = data();
+    expected[1 << 20..(1 << 20) + 512].fill(0);
+    assert_eq!(sha(&std::fs::read(&image).unwrap()), sha(&expected));
+    let source = fz_imaging::open(&image).unwrap();
+    assert!(source.read_exact_at(1 << 20, &mut [0; 512]).is_err());
+
+    // Đĩa gốc (disk 1, cùng serial) vẫn cắm: ảnh mở được, dữ liệu giả không có NTFS.
+    let out = run(
+        &FakeHost::default(),
+        &format!("13\n{}\n1\n\nc\n0\n", image.display()),
+        &reports,
+    );
+    assert!(out.contains("Còn thiếu trong ảnh: 512 byte"), "{out}");
+    assert!(out.contains("Không thấy volume NTFS"), "{out}");
+    assert_eq!(host.opened.get(), 1);
+}
+
+#[test]
+fn image_on_the_source_disk_is_refused() {
+    let base = folder("image-guard");
+    let image = base.join("tren-nguon").join("a.img");
+    let host = FakeHost::default();
+    // `check_output` giả coi thư mục "tren-nguon" thuộc đĩa 1.
+    let out = run(
+        &host,
+        &format!("12\n1\n{}\n\n0\n", image.display()),
+        &base.join("bc"),
+    );
+    assert!(out.contains("chính đĩa nguồn"), "{out}");
+    assert!(!image.exists());
+    assert_eq!(host.opened.get(), 0);
+}
+
+#[test]
+fn image_menu_needs_a_sector_map() {
+    let base = folder("image-plain");
+    std::fs::create_dir_all(&base).unwrap();
+    let plain = base.join("plain.img");
+    std::fs::write(&plain, data()).unwrap();
+    let out = run(
+        &FakeHost::default(),
+        &format!("13\n{}\n0\n", plain.display()),
+        &base.join("bc"),
+    );
+    assert!(out.contains("cần file ảnh kèm file .fzmap"), "{out}");
+}

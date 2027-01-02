@@ -257,7 +257,10 @@ fn belongs(base: u64, record_sequence: u16, in_use: bool) -> bool {
 }
 
 /// $Bitmap hiện tại của volume: bit 1 là cluster đang được cấp phát.
-pub struct Bitmap(Vec<u8>);
+pub struct Bitmap {
+    bits: Vec<u8>,
+    lost: u64,
+}
 
 impl Bitmap {
     pub fn load(volume: &Volume, catalog: &Catalog) -> Result<Self> {
@@ -270,14 +273,29 @@ impl Bitmap {
             return Err(Error::Invalid("kích thước $Bitmap"));
         }
         let mut bytes = Vec::new();
-        volume.copy_data(&data, &mut bytes)?;
-        Ok(Self(bytes))
+        // Đoạn không đọc được: coi mọi cluster trong đó là đang dùng, để không kết
+        // luận "còn trống" từ dữ liệu không có.
+        let mut lost = 0u64;
+        for (offset, len) in volume.copy_data_lossy(&data, &mut bytes)? {
+            lost = lost.saturating_add(len);
+            let from = usize::try_from(offset).unwrap_or(usize::MAX);
+            let len = usize::try_from(len).unwrap_or(usize::MAX);
+            for byte in bytes.iter_mut().skip(from).take(len) {
+                *byte = 0xFF;
+            }
+        }
+        Ok(Self { bits: bytes, lost })
+    }
+
+    /// Số byte của $Bitmap không đọc được.
+    pub fn unreadable(&self) -> u64 {
+        self.lost
     }
 
     pub fn is_set(&self, cluster: u64) -> bool {
         usize::try_from(cluster / 8)
             .ok()
-            .and_then(|i| self.0.get(i))
+            .and_then(|i| self.bits.get(i))
             // Ngoài phạm vi bitmap: coi là đã dùng, không tự tin quá mức.
             .is_none_or(|b| b >> (cluster % 8) & 1 == 1)
     }

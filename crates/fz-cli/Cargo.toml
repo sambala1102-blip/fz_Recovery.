@@ -9,6 +9,7 @@ name = "fz"
 path = "src/main.rs"
 
 [dependencies]
+fz-imaging = { path = "../fz-imaging" }
 fz-integrity = { path = "../fz-integrity" }
 fz-carving = { path = "../fz-carving" }
 fz-partition = { path = "../fz-partition" }

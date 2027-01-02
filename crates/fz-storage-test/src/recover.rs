@@ -12,12 +12,12 @@ use fz_ntfs::catalog::{Bitmap, Catalog};
 use fz_ntfs::volume::{Data, Volume};
 use fz_recovery::{Report, Target, Written};
 use fz_storage::{CachedReader, StorageReader};
-use fz_windows::{Device, DriveInfo};
+use fz_windows::Device;
 
 use crate::{human, line, save, timestamp, App};
 
-/// Cho `CachedReader` mượn thiết bị.
-struct Borrowed<'a>(&'a dyn Device);
+/// Cho `CachedReader` và bộ tạo ảnh mượn thiết bị.
+pub(crate) struct Borrowed<'a>(pub(crate) &'a dyn Device);
 
 impl StorageReader for Borrowed<'_> {
     fn len(&self) -> u64 {
@@ -109,6 +109,23 @@ fn boot_name(source: &dyn StorageReader, start: u64) -> FzResult<[u8; 8]> {
     Ok(name)
 }
 
+/// Những gì khác nhau giữa quét thiết bị và quét ảnh đĩa.
+struct Job {
+    sector: u64,
+    /// Đĩa tuyệt đối không được ghi lên.
+    protected: Vec<u32>,
+    details: String,
+    conditions: Vec<String>,
+    /// Phần đuôi của tên báo cáo.
+    name: String,
+    recycle: bool,
+    reports: PathBuf,
+}
+
+fn minutes_text(minutes: Option<u64>) -> String {
+    minutes.map_or("không rõ".into(), |m| format!("{m} phút"))
+}
+
 struct Volumes {
     /// (offset, kích thước) của các volume NTFS.
     ntfs: Vec<(u64, u64)>,
@@ -197,22 +214,10 @@ impl<R: BufRead, W: Write> App<'_, R, W> {
                  Nếu vẫn để Online, thay đổi mới nhất có thể chưa được ghi xuống đĩa."
             )?;
         }
-        writeln!(
-            self.out,
-            "\n  1. File trong Thùng rác (kể cả đã Empty)\n  2. Mọi file đã xoá"
-        )?;
-        let recycle = match self.ask("Chọn (Enter = 1): ")?.as_deref() {
-            Some("" | "1") => true,
-            Some("2") => false,
-            _ => {
-                writeln!(self.out, "Đã huỷ.")?;
-                return Ok(());
-            }
+        let Some((recycle, minutes)) = self.ask_scope()? else {
+            return Ok(());
         };
-        let minutes = self
-            .ask("Đã xoá cách đây bao nhiêu phút? (Enter = không rõ): ")?
-            .and_then(|t| t.parse::<u64>().ok());
-        let Some(reports) = self.report_folder(drive.number)? else {
+        let Some(reports) = self.report_folder(&[drive.number])? else {
             return Ok(());
         };
         let prompt = format!("Quét {}. Gõ c để bắt đầu: ", line(&drive));
@@ -228,12 +233,144 @@ impl<R: BufRead, W: Write> App<'_, R, W> {
                 return Ok(());
             }
         };
+        let trim = self.host.trim_state(&drive);
+        let job = Job {
+            sector: u64::from(drive.logical_sector),
+            protected: vec![drive.number],
+            details: crate::details(&drive),
+            conditions: vec![
+                format!(
+                    "TRIM của Windows (NTFS): {}",
+                    yes_no(trim.windows, "bật", "tắt")
+                ),
+                format!(
+                    "Thiết bị báo hỗ trợ TRIM: {}",
+                    yes_no(trim.device, "có", "không")
+                ),
+                format!(
+                    "Từ lúc xoá đến lúc quét (người dùng nhập): {}",
+                    minutes_text(minutes)
+                ),
+            ],
+            name: format!("disk{}-recover", drive.number),
+            recycle,
+            reports,
+        };
         let source = CachedReader::new(Borrowed(device.as_ref()));
+        self.analyse(&source, job, &|| device.still_present())
+    }
+
+    /// Chọn phạm vi tìm và hỏi thời gian từ lúc xoá. `None`: người dùng bỏ.
+    fn ask_scope(&mut self) -> io::Result<Option<(bool, Option<u64>)>> {
+        writeln!(
+            self.out,
+            "\n  1. File trong Thùng rác (kể cả đã Empty)\n  2. Mọi file đã xoá"
+        )?;
+        let recycle = match self.ask("Chọn (Enter = 1): ")?.as_deref() {
+            Some("" | "1") => true,
+            Some("2") => false,
+            _ => {
+                writeln!(self.out, "Đã huỷ.")?;
+                return Ok(None);
+            }
+        };
+        let minutes = self
+            .ask("Đã xoá cách đây bao nhiêu phút? (Enter = không rõ): ")?
+            .and_then(|t| t.parse::<u64>().ok());
+        Ok(Some((recycle, minutes)))
+    }
+
+    /// Mục [13]: phục hồi từ ảnh đĩa đã tạo ở mục [12].
+    pub(crate) fn recover_image(&mut self) -> io::Result<()> {
+        let Some(text) = self.ask("Đường dẫn file ảnh đã tạo ở mục [12] (Enter để quay lại): ")?
+        else {
+            return Ok(());
+        };
+        if text.is_empty() {
+            return Ok(());
+        }
+        let path = PathBuf::from(text.trim_matches('"'));
+        let opened = fz_imaging::load_map(&path)
+            .and_then(|(id, map)| Ok((id, map, fz_imaging::open(&path)?)));
+        let (id, map, image) = match opened {
+            Ok(v) => v,
+            Err(e) => {
+                writeln!(
+                    self.out,
+                    "Không mở được (cần file ảnh kèm file .fzmap): {e}"
+                )?;
+                return Ok(());
+            }
+        };
+        // Đĩa gốc có thể vẫn đang cắm: không ghi gì lên đó. Đầu đọc USB khác có thể
+        // báo serial khác; khi không đĩa nào trùng serial thì giữ nguyên mọi đĩa
+        // cùng model và dung lượng.
+        let list = match self.host.drives() {
+            Ok(list) => list,
+            Err(e) => {
+                writeln!(self.out, "Không liệt kê được đĩa nên không tiếp tục: {e}")?;
+                return Ok(());
+            }
+        };
+        let mut protected: Vec<u32> = list
+            .iter()
+            .filter(|d| d.identity == id.serial)
+            .map(|d| d.number)
+            .collect();
+        if protected.is_empty() {
+            protected = list
+                .iter()
+                .filter(|d| d.size == id.length && d.model == id.model)
+                .map(|d| d.number)
+                .collect();
+        }
+        let sector = u64::from(id.sector);
+        let missing = map
+            .count(fz_imaging::State::Failed)
+            .saturating_add(map.count(fz_imaging::State::Skipped))
+            .saturating_add(map.count(fz_imaging::State::NotRead))
+            .saturating_mul(sector);
+        let about = format!(
+            "Nguồn: ảnh đĩa {}\nĐĩa gốc: {} – {} – {} byte\nCòn thiếu trong ảnh: {missing} byte",
+            path.display(),
+            id.model,
+            id.serial,
+            id.length
+        );
+        writeln!(self.out, "{about}")?;
+        let Some((recycle, minutes)) = self.ask_scope()? else {
+            return Ok(());
+        };
+        let Some(reports) = self.report_folder(&protected)? else {
+            return Ok(());
+        };
+        let job = Job {
+            sector,
+            protected,
+            details: about,
+            conditions: vec![format!(
+                "Từ lúc xoá đến lúc tạo ảnh (người dùng nhập): {}",
+                minutes_text(minutes)
+            )],
+            name: "image-recover".into(),
+            recycle,
+            reports,
+        };
+        let source = CachedReader::new(image);
+        self.analyse(&source, job, &|| true)
+    }
+
+    fn analyse(
+        &mut self,
+        source: &dyn StorageReader,
+        job: Job,
+        present: &dyn Fn() -> bool,
+    ) -> io::Result<()> {
         let Volumes {
             ntfs: list,
             bitlocker,
             checked,
-        } = volumes(&source, u64::from(drive.logical_sector));
+        } = volumes(source, job.sector);
         if bitlocker {
             writeln!(self.out, "Có phân vùng BitLocker: chưa hỗ trợ.")?;
         }
@@ -273,28 +410,22 @@ impl<R: BufRead, W: Write> App<'_, R, W> {
             return Ok(());
         };
 
-        let trim = self.host.trim_state(&drive);
-        let conditions = vec![
-            format!(
-                "TRIM của Windows (NTFS): {}",
-                yes_no(trim.windows, "bật", "tắt")
-            ),
-            format!(
-                "Thiết bị báo hỗ trợ TRIM: {}",
-                yes_no(trim.device, "có", "không")
-            ),
-            format!(
-                "Từ lúc xoá đến lúc quét (người dùng nhập): {}",
-                minutes.map_or("không rõ".into(), |m| format!("{m} phút"))
-            ),
-        ];
+        let Job {
+            protected,
+            details,
+            conditions,
+            name,
+            recycle,
+            reports,
+            ..
+        } = job;
         for text in &conditions {
             writeln!(self.out, "{text}")?;
         }
         let scanned_at = filetime_now();
         let started = Instant::now();
         writeln!(self.out, "Đang đọc $MFT...")?;
-        let loaded = Volume::open(&source, start).and_then(|volume| {
+        let loaded = Volume::open(source, start).and_then(|volume| {
             let catalog = Catalog::scan(&volume);
             let bitmap = Bitmap::load(&volume, &catalog)?;
             Ok((volume, catalog, bitmap))
@@ -365,6 +496,12 @@ impl<R: BufRead, W: Write> App<'_, R, W> {
         let mut summary = vec![format!("Volume tại offset {start}")];
         summary.extend(conditions);
         summary.push(format!("Tìm thấy {} mục, {seconds:.1} s", found.len()));
+        if bitmap.unreadable() > 0 {
+            summary.push(format!(
+                "CẢNH BÁO: {} byte của $Bitmap không đọc được; các cluster đó coi như đang dùng",
+                bitmap.unreadable()
+            ));
+        }
         if volume.mft_truncated {
             summary.push("CẢNH BÁO: chỉ quét được một phần $MFT".into());
         }
@@ -374,11 +511,11 @@ impl<R: BufRead, W: Write> App<'_, R, W> {
 
         let mut outcomes: Vec<Outcome> = found.iter().map(|_| Outcome::default()).collect();
         if !found.is_empty() {
-            if let Some(output) = self.output_folder(drive.number)? {
+            if let Some(output) = self.output_folder(&protected)? {
                 self.write_out(
                     (&volume, &catalog),
                     &mut found,
-                    &drive,
+                    &protected,
                     &output,
                     &mut outcomes,
                     &mut summary,
@@ -404,7 +541,7 @@ impl<R: BufRead, W: Write> App<'_, R, W> {
                 f.note
             ));
         }
-        if !device.still_present() {
+        if !present() {
             summary.push("CẢNH BÁO: thiết bị bị tháo hoặc mất kết nối trong lúc chạy".into());
             writeln!(self.out, "{}", summary.last().map_or("", String::as_str))?;
         }
@@ -414,18 +551,14 @@ impl<R: BufRead, W: Write> App<'_, R, W> {
             "FZ STORAGE TEST {}\nThời điểm (UTC): {when}\nBài kiểm tra: {}\n\n{}\n\n{}\n\n{list_text}",
             env!("CARGO_PKG_VERSION"),
             if recycle { "Phục hồi Thùng rác" } else { "Phục hồi file đã xoá" },
-            crate::details(&drive),
+            details,
             summary.join("\n"),
         );
-        if let Err(reason) = self.host.check_output(&reports, drive.number) {
+        if let Err(reason) = self.check_outputs(&reports, &protected) {
             writeln!(self.out, "KHÔNG ghi báo cáo: {reason}")?;
             return Ok(());
         }
-        match save(
-            &reports,
-            &format!("{stamp}-disk{}-recover", drive.number),
-            &report,
-        ) {
+        match save(&reports, &format!("{stamp}-{name}"), &report) {
             Ok(path) => writeln!(self.out, "Báo cáo: {}", path.display())?,
             Err(e) => writeln!(self.out, "Không ghi được báo cáo: {e}")?,
         }
@@ -434,7 +567,7 @@ impl<R: BufRead, W: Write> App<'_, R, W> {
 
     /// Thư mục lưu file cứu được: phải nằm ngoài đĩa nguồn, và mới hoặc trống
     /// (junction có sẵn bên trong không thể dẫn file về đĩa nguồn).
-    fn output_folder(&mut self, source: u32) -> io::Result<Option<PathBuf>> {
+    fn output_folder(&mut self, sources: &[u32]) -> io::Result<Option<PathBuf>> {
         loop {
             let Some(text) =
                 self.ask("\nThư mục lưu file cứu được, trên đĩa KHÁC (Enter = không lưu): ")?
@@ -447,7 +580,7 @@ impl<R: BufRead, W: Write> App<'_, R, W> {
             }
             if !path.is_absolute() {
                 writeln!(self.out, "Hãy nhập đường dẫn đầy đủ, ví dụ D:\\ketqua")?;
-            } else if let Err(reason) = self.host.check_output(&path, source) {
+            } else if let Err(reason) = self.check_outputs(&path, sources) {
                 writeln!(self.out, "Từ chối: {reason}")?;
             } else if path.exists() && fs::read_dir(&path).map_or(true, |mut d| d.next().is_some())
             {
@@ -462,7 +595,7 @@ impl<R: BufRead, W: Write> App<'_, R, W> {
         &mut self,
         (volume, catalog): (&Volume, &Catalog),
         found: &mut [Found],
-        drive: &DriveInfo,
+        protected: &[u32],
         output: &Path,
         outcomes: &mut [Outcome],
         summary: &mut Vec<String>,
@@ -475,7 +608,7 @@ impl<R: BufRead, W: Write> App<'_, R, W> {
             }
         };
         // Kiểm lại sau khi thư mục đã tồn tại thật.
-        if let Err(reason) = self.host.check_output(output, drive.number) {
+        if let Err(reason) = self.check_outputs(output, protected) {
             writeln!(self.out, "Từ chối: {reason}")?;
             return Ok(());
         }

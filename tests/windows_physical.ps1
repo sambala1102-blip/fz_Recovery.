@@ -124,6 +124,16 @@ $hashes = [regex]::Matches($text, "SHA-256: ([0-9a-f]{64})") | ForEach-Object { 
 Check "báo cáo mục 11 có đường dẫn và trạng thái TRIM" ($text -match "đúng cả đường dẫn 30/30" -and $text -match "TRIM của Windows \(NTFS\): (bật|tắt)" -and $text -match "Thiết bị báo hỗ trợ TRIM: ")
 $text -split "`n" | Where-Object { $_ -match "TRIM|Metadata tìm được|phân mảnh|Chấm điểm" } | Write-Host
 Check "đĩa không đổi sau khi quét và phục hồi" ($hashes.Count -ge 2 -and $hashes[0] -eq $hashes[-1])
+
+# E: tạo ảnh (mục 12) rồi cứu từ ảnh (mục 13).
+$image = Join-Path $Work "anh/rac.img"
+$out2 = Join-Path $Work "cuu-tu-anh"
+$text = Menu @("12", "$n", $image, "c")
+Check "mục 12 tạo ảnh không lỗi đọc" ($text -match "Kết quả: XONG" -and $text -match "Không đọc được: 0 byte" -and (Test-Path "$image.fzmap"))
+Check "SHA-256 file ảnh khớp thiết bị" ((Get-FileHash $image -Algorithm SHA256).Hash.ToLower() -eq $hashes[0])
+$text = Menu @("13", $image, "1", "0", $out2, $originals)
+Check "mục 13 cứu đủ 30/30 file từ ảnh" ($text -match "đúng nội dung 30/30, đúng cả tên 30/30")
+Remove-Item -Recurse -Force (Split-Path $image), $out2
 Set-Disk -Number $n -IsOffline $false
 DiskPart-Run @("select vdisk file=`"$vhd`"", "detach vdisk")
 Remove-Item $vhd

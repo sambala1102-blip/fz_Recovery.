@@ -4,13 +4,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use fz_carving::Options;
 use fz_core::{ContentCheck, Error, Evidence, Result, Status, Times};
+use fz_imaging::Source;
 use fz_metadata_recovery::DeletedFile;
 use fz_ntfs::boot::BootSector;
 use fz_ntfs::catalog::{Bitmap, Catalog};
 use fz_ntfs::record::{self, Body, ATTR_DATA};
 use fz_ntfs::volume::Volume;
 use fz_recovery::{Report, Target, Written};
-use fz_storage::{CachedReader, ImageReader, StorageReader};
+use fz_storage::{CachedReader, StorageReader};
 
 const USAGE: &str = "cách dùng:
   fz info <image> [--offset N]
@@ -99,8 +100,8 @@ fn usage() -> ExitCode {
 }
 
 /// Mở nguồn chỉ đọc, có đệm cho các lần đọc nhỏ.
-fn open_source(path: &str) -> Result<CachedReader<ImageReader>> {
-    Ok(CachedReader::new(ImageReader::open(path)?))
+fn open_source(path: &str) -> Result<CachedReader<Source>> {
+    Ok(CachedReader::new(fz_imaging::open(path)?))
 }
 
 /// Lấy `--name value` ra khỏi danh sách tham số.
@@ -112,7 +113,7 @@ fn take_option(args: &mut Vec<String>, name: &str) -> Option<String> {
 }
 
 struct Session {
-    source: CachedReader<ImageReader>,
+    source: CachedReader<Source>,
     offset: u64,
     boot_at: Option<u64>,
 }

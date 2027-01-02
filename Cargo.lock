@@ -17,6 +17,7 @@ version = "0.1.0"
 dependencies = [
  "fz-carving",
  "fz-core",
+ "fz-imaging",
  "fz-integrity",
  "fz-metadata-recovery",
  "fz-ntfs",
@@ -30,6 +31,15 @@ dependencies = [
 [[package]]
 name = "fz-core"
 version = "0.1.0"
+
+[[package]]
+name = "fz-imaging"
+version = "0.1.0"
+dependencies = [
+ "fz-core",
+ "fz-integrity",
+ "fz-storage",
+]
 
 [[package]]
 name = "fz-integrity"
@@ -105,6 +115,7 @@ name = "fz-storage-test"
 version = "0.1.0"
 dependencies = [
  "fz-core",
+ "fz-imaging",
  "fz-integrity",
  "fz-metadata-recovery",
  "fz-ntfs",

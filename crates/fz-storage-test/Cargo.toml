@@ -5,6 +5,7 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+fz-imaging = { path = "../fz-imaging" }
 fz-core = { path = "../fz-core" }
 fz-integrity = { path = "../fz-integrity" }
 fz-metadata-recovery = { path = "../fz-metadata-recovery" }

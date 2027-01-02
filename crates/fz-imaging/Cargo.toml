@@ -1,0 +1,13 @@
+[package]
+name = "fz-imaging"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+fz-core = { path = "../fz-core" }
+fz-integrity = { path = "../fz-integrity" }
+fz-storage = { path = "../fz-storage" }
+
+[lints]
+workspace = true

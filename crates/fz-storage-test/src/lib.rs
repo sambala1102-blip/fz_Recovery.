@@ -2,6 +2,7 @@
 //! menu chạy thử được bằng thiết bị giả.
 
 mod checks;
+mod imaging;
 mod recover;
 
 use std::fs;
@@ -58,6 +59,8 @@ const MENU: &str = "
  [9]  So sánh file image với thiết bị (ImageReader và PhysicalDriveReader)
  [10] Xem lịch sử và kết quả kiểm thử
  [11] TÌM VÀ PHỤC HỒI FILE ĐÃ XOÁ trên thiết bị NTFS
+ [12] TẠO ẢNH ĐĨA kèm bản đồ sector lỗi (dừng rồi chạy tiếp được)
+ [13] Phục hồi file đã xoá từ ảnh đĩa đã tạo
  [0]  Thoát
  Ctrl+C trong lúc đang đọc: dừng và quay lại menu.";
 
@@ -202,7 +205,9 @@ impl<'a, R: BufRead, W: Write> App<'a, R, W> {
                 "9" => self.test(Test::Compare)?,
                 "10" => self.history()?,
                 "11" => self.recover()?,
-                _ => writeln!(self.out, "Lựa chọn không hợp lệ, hãy nhập số từ 0 đến 11.")?,
+                "12" => self.image()?,
+                "13" => self.recover_image()?,
+                _ => writeln!(self.out, "Lựa chọn không hợp lệ, hãy nhập số từ 0 đến 13.")?,
             }
         }
     }
@@ -272,9 +277,9 @@ impl<'a, R: BufRead, W: Write> App<'a, R, W> {
     }
 
     /// Thư mục báo cáo nằm ngoài đĩa nguồn, hỏi lại nếu thư mục hiện tại không đạt.
-    fn report_folder(&mut self, source: u32) -> io::Result<Option<PathBuf>> {
+    fn report_folder(&mut self, sources: &[u32]) -> io::Result<Option<PathBuf>> {
         loop {
-            match self.host.check_output(&self.reports, source) {
+            match self.check_outputs(&self.reports, sources) {
                 Ok(()) => return Ok(Some(self.reports.clone())),
                 Err(reason) => {
                     writeln!(
@@ -289,6 +294,13 @@ impl<'a, R: BufRead, W: Write> App<'a, R, W> {
                 _ => return Ok(None),
             }
         }
+    }
+
+    /// `dir` phải nằm ngoài mọi đĩa trong `sources`.
+    fn check_outputs(&self, dir: &std::path::Path, sources: &[u32]) -> Result<(), String> {
+        sources
+            .iter()
+            .try_for_each(|&disk| self.host.check_output(dir, disk))
     }
 
     fn test(&mut self, test: Test) -> io::Result<()> {
@@ -308,7 +320,7 @@ impl<'a, R: BufRead, W: Write> App<'a, R, W> {
         let Some(plan) = self.plan(test, &drive)? else {
             return Ok(());
         };
-        let Some(folder) = self.report_folder(drive.number)? else {
+        let Some(folder) = self.report_folder(&[drive.number])? else {
             return Ok(());
         };
         let prompt = format!("{} – {}. Gõ c để bắt đầu: ", test.title(), line(&drive));
