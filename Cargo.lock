@@ -76,6 +76,7 @@ dependencies = [
 name = "fz-recovery"
 version = "0.1.0"
 dependencies = [
+ "fz-carving",
  "fz-core",
  "fz-integrity",
  "fz-ntfs",

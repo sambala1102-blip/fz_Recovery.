@@ -91,7 +91,13 @@ Muốn thử giống HDD bằng VHD, chạy với quyền quản trị trước 
 Lệnh này đổi cài đặt của cả máy. Để thấy kết quả, chép hơn vài trăm file trước khi format.
 
 ## Khi có lỗi
-- File ghi dở mang đuôi `.fz-incomplete`; chương trình thoát mã 1.
+- Vùng nguồn không đọc được thì ghi 0 đúng chỗ đó: file mang trạng thái `Partial`, cột
+  `unread_ranges` trong `fz-report.csv` ghi offset+độ dài, chương trình thoát mã 1.
+- File ghi dở vì lỗi ở đĩa đích mang đuôi `.fz-incomplete`.
+- `Complete`: đủ byte, không lỗi đọc, và checksum của chính file khớp (PNG, ZIP, DOCX,
+  XLSX, PPTX), hoặc nội dung nằm trong MFT record. `Unverified`: đủ byte theo metadata
+  nhưng không có gì xác nhận. `Corrupted`: checksum không khớp; vẫn ghi ra `corrupted/`.
+  Cluster bị cấp phát lại chỉ là ghi chú, không tự làm file thành `Corrupted`.
 - Sector không đọc được khi quét được báo bằng cảnh báo trên màn hình.
 
 ## Giới hạn đã biết

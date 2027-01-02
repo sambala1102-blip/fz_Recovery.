@@ -11,7 +11,7 @@ mod zip;
 
 use std::io::Write;
 
-use fz_core::{Error, Result};
+use fz_core::{ContentCheck, Error, Result};
 use fz_storage::{read_lossy, StorageReader};
 pub use window::Window;
 
@@ -110,6 +110,32 @@ fn identify(window: &mut Window, options: &Options, head: &[u8]) -> Option<Found
         pdf::carve(window)
     } else {
         None
+    }
+}
+
+/// Kiểm nội dung một file đã ghi ra, theo đuôi tên của nó. Đuôi không nhận ra, hoặc
+/// nội dung không đủ để kết luận, là `NotChecked`.
+pub fn check(source: &dyn StorageReader, extension: &str) -> ContentCheck {
+    let Ok(len) = usize::try_from(source.len()) else {
+        return ContentCheck::NotChecked;
+    };
+    if len == 0 || len > window::LIMIT {
+        return ContentCheck::NotChecked;
+    }
+    let mut window = Window::new(source, 0);
+    let structured = |found: Option<Found>| match found {
+        Some(f) if f.consumed == len as u64 && f.validation != Validation::Weak => {
+            ContentCheck::Structure
+        }
+        _ => ContentCheck::NotChecked,
+    };
+    match extension.to_ascii_lowercase().as_str() {
+        "png" => png::check(&mut window, len),
+        "zip" | "docx" | "xlsx" | "pptx" => zip::check(&mut window, len),
+        "jpg" | "jpeg" => structured(jpeg::carve(&mut window)),
+        "pdf" => structured(pdf::carve(&mut window)),
+        "mp4" | "mov" => structured(mp4::carve(source, 0)),
+        _ => ContentCheck::NotChecked,
     }
 }
 

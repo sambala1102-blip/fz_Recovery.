@@ -3,7 +3,7 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fz_carving::Options;
-use fz_core::{Error, Result, Status, Times};
+use fz_core::{ContentCheck, Error, Evidence, Result, Status, Times};
 use fz_metadata_recovery::DeletedFile;
 use fz_ntfs::boot::BootSector;
 use fz_ntfs::catalog::{Bitmap, Catalog};
@@ -158,6 +158,12 @@ fn remnants(path: &str, output: Option<&Path>) -> Result<()> {
     })?;
     eprintln!();
     warn_unreadable(report.unreadable);
+    if report.skipped_records > 0 {
+        eprintln!(
+            "cảnh báo: vượt trần, {} MFT record CHƯA được xét: kết quả không đầy đủ",
+            report.skipped_records
+        );
+    }
     for start in &report.current_volumes {
         println!("volume đang mở được tại offset {start}: dùng scan-volume / scan-deleted");
     }
@@ -182,14 +188,7 @@ fn remnants(path: &str, output: Option<&Path>) -> Result<()> {
         }
         let volume = fs.volume(&source);
         for f in &fs.files {
-            println!(
-                "{:?}\t{}\t{}\t{}",
-                f.status,
-                f.size.map_or("?".to_string(), |s| s.to_string()),
-                f.path,
-                f.note
-            );
-            record(&mut csv, f.status, &f.path, f.note, (f.times, None), || {
+            let write = || {
                 let Some(out) = output else { return Ok(None) };
                 // Mỗi filesystem một thư mục riêng, không trộn.
                 let out = out.join(format!("fs{i}"));
@@ -206,8 +205,24 @@ fn remnants(path: &str, output: Option<&Path>) -> Result<()> {
                 let (Some(volume), Some(data)) = (&volume, &f.data) else {
                     return Ok(None);
                 };
-                fz_recovery::write_mapped(volume, data, f.status, &f.path, f.times, &out)
-            });
+                let assessment = (f.status, f.evidence);
+                fz_recovery::write_mapped(volume, data, assessment, &f.path, f.times, &out)
+            };
+            let status = record(
+                &mut csv,
+                f.status,
+                f.evidence,
+                &f.path,
+                f.note,
+                (f.times, None),
+                write,
+            );
+            println!(
+                "{status:?}\t{}\t{}\t{}",
+                f.size.map_or("?".to_string(), |s| s.to_string()),
+                f.path,
+                f.note
+            );
         }
     }
     let total: usize = report.filesystems.iter().map(|f| f.files.len()).sum();
@@ -256,6 +271,7 @@ fn carve(path: &str, at: Location, free_only: bool, output: Option<&Path>) -> Re
         record(
             &mut report,
             Status::ContentOnly,
+            Evidence::default(),
             &name,
             found.note,
             (None, None),
@@ -340,31 +356,61 @@ fn report_in(output: Option<&Path>) -> Result<Option<Report>> {
 }
 
 /// In lỗi ghi nhưng không dừng cả đợt; mọi mục đều được đưa vào báo cáo.
+/// Trả về trạng thái cuối cùng (sau khi đọc nội dung, nếu có ghi ra).
 fn record(
     report: &mut Option<Report>,
     status: Status,
+    evidence: Evidence,
     path: &str,
     note: &str,
     stamp: Stamp,
     write: impl FnOnce() -> Result<Option<Written>>,
-) {
-    let Some(report) = report else { return };
-    let (written, note) = match write() {
-        Ok(Some(w)) if w.all_zero => {
-            ZEROED.fetch_add(1, Ordering::Relaxed);
-            (Some(w), format!("{note}; nội dung toàn số 0"))
-        }
+) -> Status {
+    let Some(report) = report else { return status };
+    let mut status = status;
+    let (written, mut note) = match write() {
         Ok(w) => (w, note.to_string()),
         Err(e) => {
+            if matches!(e, Error::Invalid(m) if m == fz_recovery::NOTHING_READ) {
+                status = Status::MetadataOnly;
+            }
             FAILED.fetch_add(1, Ordering::Relaxed);
             eprintln!("fz: không ghi được {path}: {e}");
             (None, format!("{note}; lỗi ghi: {e}"))
         }
     };
-    if let Err(e) = report.add(status, path, written.as_ref(), stamp.0, stamp.1, &note) {
+    if let Some(w) = &written {
+        status = w.status.unwrap_or(status);
+        if w.all_zero {
+            ZEROED.fetch_add(1, Ordering::Relaxed);
+            note = format!("{note}; nội dung toàn số 0");
+        }
+        if w.content == ContentCheck::Failed {
+            note = format!("{note}; checksum của file không khớp");
+        }
+        if w.misplaced {
+            FAILED.fetch_add(1, Ordering::Relaxed);
+            note = format!("{note}; không chuyển được sang thư mục đúng trạng thái");
+        }
+        if !w.lost.is_empty() {
+            FAILED.fetch_add(1, Ordering::Relaxed);
+            eprintln!("fz: {path}: có vùng không đọc được, đã ghi 0 vào file");
+            note = format!("{note}; có vùng không đọc được, đã ghi 0");
+        }
+    }
+    if let Err(e) = report.add(
+        status,
+        evidence,
+        path,
+        written.as_ref(),
+        stamp.0,
+        stamp.1,
+        &note,
+    ) {
         FAILED.fetch_add(1, Ordering::Relaxed);
         eprintln!("fz: không ghi được báo cáo: {e}");
     }
+    status
 }
 
 fn recycle(path: &str, at: Location, output: Option<&Path>) -> Result<()> {
@@ -372,22 +418,17 @@ fn recycle(path: &str, at: Location, output: Option<&Path>) -> Result<()> {
         let items = fz_recycle_bin::scan(volume, catalog, bitmap);
         let mut report = report_in(output)?;
         for item in &items {
-            println!(
-                "{:?}\t{}\t{}\t{}",
-                item.status,
-                if item.deleted { "deleted" } else { "in-bin" },
-                item.original_path.as_deref().unwrap_or("?"),
-                item.note
-            );
             let original = item.original_path.as_deref();
             let target = Target {
                 status: item.status,
                 content_record: item.content_record,
                 original_path: original,
+                evidence: item.evidence,
             };
-            record(
+            let status = record(
                 &mut report,
                 item.status,
+                item.evidence,
                 original.unwrap_or("?"),
                 item.note,
                 (
@@ -398,6 +439,12 @@ fn recycle(path: &str, at: Location, output: Option<&Path>) -> Result<()> {
                     let out = output.unwrap_or(Path::new(""));
                     fz_recovery::write_file(volume, catalog, &target, out)
                 },
+            );
+            println!(
+                "{status:?}\t{}\t{}\t{}",
+                if item.deleted { "deleted" } else { "in-bin" },
+                original.unwrap_or("?"),
+                item.note
             );
         }
         println!("tổng: {} mục", items.len());
@@ -412,21 +459,16 @@ fn files(path: &str, at: Location, list: Lister, output: Option<&Path>) -> Resul
         let items = list(volume, catalog, bitmap);
         let mut report = report_in(output)?;
         for item in &items {
-            println!(
-                "{:?}\t{}\t{}\t{}",
-                item.status,
-                item.size.map_or("?".to_string(), |s| s.to_string()),
-                item.path,
-                item.note
-            );
             let target = Target {
                 status: item.status,
                 content_record: item.content_record,
                 original_path: Some(&item.path),
+                evidence: item.evidence,
             };
-            record(
+            let status = record(
                 &mut report,
                 item.status,
+                item.evidence,
                 &item.path,
                 item.note,
                 (times_of(catalog, item.content_record), item.deleted_at),
@@ -434,6 +476,12 @@ fn files(path: &str, at: Location, list: Lister, output: Option<&Path>) -> Resul
                     let out = output.unwrap_or(Path::new(""));
                     fz_recovery::write_file(volume, catalog, &target, out)
                 },
+            );
+            println!(
+                "{status:?}\t{}\t{}\t{}",
+                item.size.map_or("?".to_string(), |s| s.to_string()),
+                item.path,
+                item.note
             );
         }
         println!("tổng: {} mục", items.len());

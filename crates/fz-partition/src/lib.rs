@@ -175,13 +175,43 @@ pub fn read_table(source: &dyn StorageReader) -> Vec<Partition> {
             (Err(_), Ok(b)) => {
                 // Đĩa đổi từ GPT sang MBR có thể còn sót bảng GPT dự phòng ở cuối:
                 // MBR có phân vùng thật thì MBR mới là bảng đang dùng.
-                let current = mbr(source, 512);
+                let current = mbr_auto(source);
                 return if current.is_empty() { b } else { current };
             }
             (Err(_), Err(_)) => {}
         }
     }
-    mbr(source, 512)
+    mbr_auto(source)
+}
+
+/// MBR không ghi kích thước sector. Đĩa 4Kn: LBA phải nhân 4096. Chỉ chọn 4096 khi
+/// đó là cách duy nhất có boot sector nằm đúng đầu một phân vùng.
+fn mbr_auto(source: &dyn StorageReader) -> Vec<Partition> {
+    let boots = |list: &[Partition]| {
+        list.iter()
+            .filter(|p| sector(source, p.start, 512).is_ok_and(|s| is_volume_boot(&s)))
+            .count()
+    };
+    let small = mbr(source, 512);
+    if boots(&small) > 0 {
+        return small;
+    }
+    let large = mbr(source, 4096);
+    if boots(&large) > 0 {
+        large
+    } else {
+        small
+    }
+}
+
+fn is_volume_boot(s: &[u8]) -> bool {
+    let at = |from: usize, tag: &[u8]| s.get(from..from.saturating_add(tag.len())) == Some(tag);
+    s.get(510..512) == Some([0x55, 0xAA].as_slice())
+        && (at(3, b"NTFS    ")
+            || at(3, b"EXFAT   ")
+            || at(3, b"-FVE-FS-")
+            || at(54, b"FAT")
+            || at(82, b"FAT32"))
 }
 
 /// Mọi mục của mọi bảng đọc được, kể cả bảng có thể đã cũ. Dùng để tìm volume:
@@ -242,6 +272,25 @@ mod stale_gpt_tests {
         let at = last as usize * 512;
         d[at..at + 92].copy_from_slice(&h);
         Memory(d)
+    }
+
+    /// MBR của đĩa sector 4096: LBA 16 là byte 65536.
+    #[test]
+    fn mbr_on_4096_byte_sectors() {
+        let mut d = vec![0u8; 1 << 20];
+        d[450] = 7;
+        d[454..458].copy_from_slice(&16u32.to_le_bytes());
+        d[458..462].copy_from_slice(&32u32.to_le_bytes());
+        d[510..512].copy_from_slice(&[0x55, 0xAA]);
+        let boot = 16 * 4096;
+        d[boot + 3..boot + 11].copy_from_slice(b"NTFS    ");
+        d[boot + 510..boot + 512].copy_from_slice(&[0x55, 0xAA]);
+        let found = read_table(&Memory(d.clone()));
+        assert_eq!((found[0].start, found[0].size), (65536, 32 * 4096));
+        // Boot sector ở vị trí 512 byte thì giữ cách hiểu 512.
+        d[8192 + 3..8192 + 11].copy_from_slice(b"NTFS    ");
+        d[8192 + 510..8192 + 512].copy_from_slice(&[0x55, 0xAA]);
+        assert_eq!(read_table(&Memory(d))[0].start, 8192);
     }
 
     #[test]

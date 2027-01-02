@@ -3,6 +3,7 @@
 
 Cần root + FUSE, mkntfs, ntfs-3g. Build trước: cargo build -p fz-cli
 """
+import csv
 import os
 import subprocess
 import sys
@@ -40,6 +41,11 @@ def make(image, size, files):
     time.sleep(1.5)
 
 
+def read(path):
+    with open(path, "rb") as f:
+        return f.read()
+
+
 def tree(root):
     return {f: os.path.join(d, f) for d, _, names in os.walk(root) for f in names}
 
@@ -55,8 +61,15 @@ with tempfile.TemporaryDirectory() as work:
     r = fz("recover-volume", image, "--output", out)
     names = tree(out)
     check("mã thoát khác 0", r.returncode == 1)
-    check("không có file mang tên thật", "big.bin" not in names)
-    check("phần đọc được giữ ở .fz-incomplete", "big.bin.fz-incomplete" in names)
+    kept = read(names["big.bin"]) if "big.bin" in names else b""
+    folder = os.path.relpath(names.get("big.bin", out), out).split(os.sep)[0]
+    check("file nằm trong partial/", folder == "partial")
+    check("phần đọc được còn đúng byte", len(kept) == len(data) and kept[:9_000_000] == data[:9_000_000])
+    check("phần không đọc được là số 0", kept[-1_000_000:] == bytes(1_000_000))
+    with open(f"{out}/fz-report.csv", encoding="utf-8-sig", newline="") as f:
+        row = next(x for x in csv.DictReader(f) if x["original_path"] == "big.bin")
+    check("báo cáo ghi Partial và khoảng không đọc được",
+          row["status"] == "Partial" and "+" in row["unread_ranges"])
 
     print("Tên tiếng Việt rất dài")
     image, out = f"{work}/b.img", f"{work}/out-b"

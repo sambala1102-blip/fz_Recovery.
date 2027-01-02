@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use fz_core::Status;
+use fz_core::{Allocation, Evidence, Mapping, Metadata, PathState, Status};
 use fz_ntfs::catalog::{Bitmap, Catalog, Entry};
 use fz_ntfs::index::{self, IndexEntry};
 use fz_ntfs::logfile::{self, Removed};
@@ -22,32 +22,50 @@ pub struct Assessment {
     pub status: Status,
     pub note: &'static str,
     pub size: Option<u64>,
+    /// Chỉ mapping và allocation; tên và đường dẫn do nơi gọi điền.
+    pub evidence: Evidence,
 }
 
-/// Đánh giá khả năng đọc lại nội dung của một record.
+/// Đánh giá khả năng đọc lại nội dung của một record, trước khi đọc.
 pub fn assess(volume: &Volume, catalog: &Catalog, bitmap: &Bitmap, entry: &Entry) -> Assessment {
     let data: Option<Data> = catalog.data(volume, entry.number).ok().flatten();
+    let mut evidence = Evidence {
+        metadata: Metadata::Record,
+        may_complete: true,
+        ..Evidence::default()
+    };
     let (status, note) = match &data {
         None => (Status::MetadataOnly, "không đọc được $DATA"),
-        Some(d) if volume.recoverable_len(d) < d.size() => (Status::Partial, "thiếu data run"),
-        Some(_) if entry.in_use => (Status::Complete, "record đang dùng"),
-        Some(Data::Resident(_)) => (
-            Status::Complete,
-            "nội dung nằm trong record chưa tái sử dụng",
-        ),
-        Some(d) => match bitmap.allocated(d) {
-            (0, _) => (
-                Status::Unverified,
-                "cluster đang trống, không chứng minh được là chưa bị ghi đè",
-            ),
-            (used, total) if used < total => (Status::Partial, "một phần cluster đã cấp phát lại"),
-            _ => (Status::Corrupted, "cluster đã cấp phát lại"),
-        },
+        Some(d) if volume.recoverable_len(d) < d.size() => {
+            evidence.mapping = Mapping::Missing;
+            (Status::Partial, "thiếu data run")
+        }
+        Some(Data::Resident(_)) => {
+            evidence.mapping = Mapping::Resident;
+            (Status::Complete, "nội dung nằm trong MFT record")
+        }
+        Some(d) => {
+            evidence.mapping = Mapping::Full;
+            let (used, total) = bitmap.allocated(d);
+            evidence.allocation = match used {
+                0 => Allocation::Free,
+                u if u < total => Allocation::Partly,
+                _ => Allocation::Allocated,
+            };
+            let note = match evidence.allocation {
+                _ if entry.in_use => "record đang dùng; chưa kiểm được nội dung",
+                Allocation::Free => "cluster đang trống, không chứng minh được là chưa bị ghi đè",
+                Allocation::Partly => "một phần cluster đã cấp phát lại, có thể đã bị ghi đè",
+                _ => "cluster đã cấp phát lại, có thể đã bị ghi đè",
+            };
+            (Status::Unverified, note)
+        }
     };
     Assessment {
         status,
         note,
         size: data.map(|d| d.size()),
+        evidence,
     }
 }
 
@@ -61,6 +79,7 @@ pub struct DeletedFile {
     pub size: Option<u64>,
     /// `None` khi chỉ còn tên trong index.
     pub content_record: Option<u64>,
+    pub evidence: Evidence,
     /// Thời điểm xoá (FILETIME), chỉ biết khi có `$UsnJrnl`.
     pub deleted_at: Option<u64>,
     pub note: &'static str,
@@ -190,10 +209,27 @@ fn index_entries(volume: &Volume, catalog: &Catalog, dir: u64) -> Vec<IndexEntry
     found
 }
 
+fn path_state(complete: bool) -> PathState {
+    if complete {
+        PathState::Full
+    } else {
+        PathState::Broken
+    }
+}
+
+/// Bằng chứng của một mục chỉ còn tên.
+fn name_only(complete: bool) -> Evidence {
+    Evidence {
+        metadata: Metadata::NameOnly,
+        path: path_state(complete),
+        ..Evidence::default()
+    }
+}
+
 /// Mọi file còn in-use của một volume đã mất (bị xóa phân vùng hoặc bị tạo đè).
 ///
-/// $Bitmap ở đây là của volume cũ, không biết gì về dữ liệu ghi sau này, nên nội dung
-/// non-resident chỉ được coi là `Unverified`.
+/// $Bitmap ở đây là của volume cũ, không biết gì về dữ liệu ghi sau này, nên không
+/// ghi nhận tình trạng cấp phát.
 pub fn live_files(volume: &Volume, catalog: &Catalog, bitmap: &Bitmap) -> Vec<DeletedFile> {
     let mut numbers: Vec<u64> = catalog.entries.keys().copied().collect();
     numbers.sort_unstable();
@@ -210,21 +246,19 @@ pub fn live_files(volume: &Volume, catalog: &Catalog, bitmap: &Bitmap) -> Vec<De
         if path.starts_with("$Extend\\") {
             continue;
         }
-        let mut a = assess(volume, catalog, bitmap, entry);
-        let resident = matches!(
-            catalog.data(volume, entry.number),
-            Ok(Some(Data::Resident(_)))
-        );
-        if a.status == Status::Complete && !resident {
-            a.status = Status::Unverified;
-            a.note = "mapping đầy đủ, không chứng minh được là chưa bị ghi đè";
-        }
+        let a = assess(volume, catalog, bitmap, entry);
+        let evidence = Evidence {
+            path: path_state(path_complete),
+            allocation: Allocation::Unknown,
+            ..a.evidence
+        };
         files.push(DeletedFile {
             status: a.status,
             path,
             path_complete,
             size: a.size,
             content_record: Some(entry.number),
+            evidence,
             deleted_at: None,
             note: a.note,
         });
@@ -341,6 +375,10 @@ pub fn scan(volume: &Volume, catalog: &Catalog, bitmap: &Bitmap) -> Vec<DeletedF
             path_complete,
             size: a.size,
             content_record: Some(entry.number),
+            evidence: Evidence {
+                path: path_state(path_complete),
+                ..a.evidence
+            },
             deleted_at: journal_file.and_then(|f| f.deleted_at),
             note: match (own, from_index, from_journal, &residual) {
                 (None, Some(_), ..) => "tên lấy từ index thư mục; record không còn $FILE_NAME",
@@ -379,6 +417,7 @@ pub fn scan(volume: &Volume, catalog: &Catalog, bitmap: &Bitmap) -> Vec<DeletedF
             path_complete,
             size: Some(size),
             content_record: None,
+            evidence: name_only(path_complete),
             deleted_at: None,
             note: "chỉ còn tên trong index thư mục (record đã bị dùng lại)",
         });
@@ -424,6 +463,7 @@ pub fn scan(volume: &Volume, catalog: &Catalog, bitmap: &Bitmap) -> Vec<DeletedF
             path_complete,
             size: None,
             content_record: None,
+            evidence: name_only(path_complete),
             deleted_at: Some(*time),
             note: "chỉ còn tên trong $UsnJrnl (record đã bị dùng lại)",
         });
@@ -462,6 +502,7 @@ pub fn scan(volume: &Volume, catalog: &Catalog, bitmap: &Bitmap) -> Vec<DeletedF
             path_complete,
             size: Some(r.size),
             content_record: None,
+            evidence: name_only(path_complete),
             deleted_at: None,
             note: "chỉ còn tên trong $LogFile (record đã bị dùng lại)",
         });

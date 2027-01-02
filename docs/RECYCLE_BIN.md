@@ -5,9 +5,10 @@ Cùng thư mục cha (số record và sequence) và cùng phần tên sau $I/$R,
 Kích thước lệch thì hạ xuống Unverified. Trùng nhiều ứng viên thì không ghép.
 
 ## Mức kết quả
-- Complete: record đang dùng, hoặc nội dung resident trong record chưa tái sử dụng.
-- Unverified: file đã xóa, cluster đang trống; không chứng minh được là chưa bị ghi đè.
-- Partial / Corrupted: một phần / toàn bộ cluster đã cấp phát lại, hoặc thiếu run.
+- Complete: nội dung resident trong MFT record, hoặc checksum của file khớp (kiểm sau khi đọc).
+- Unverified: đủ data run nhưng không có gì xác nhận nội dung, kể cả record đang dùng và
+  cluster đã cấp phát lại (cấp phát lại không chứng minh đã ghi đè).
+- Partial: thiếu data run hoặc có vùng không đọc được. Corrupted: checksum không khớp.
 - ContentOnly: có $R, không có $I. MetadataOnly: chỉ còn thông tin.
 
 ## Kiểm thử

@@ -28,8 +28,8 @@ pub struct Catalog {
     pub entries: HashMap<u64, Entry>,
     /// base record -> các extension record.
     extensions: HashMap<u64, Vec<u64>>,
-    /// $FILE_NAME bị đẩy sang extension record.
-    extension_names: HashMap<u64, name::FileName>,
+    /// $FILE_NAME bị đẩy sang extension record, kèm tham chiếu base (số và sequence).
+    extension_names: Vec<(u64, name::FileName)>,
     /// Record có chữ ký FILE nhưng hỏng.
     pub bad_records: u64,
 }
@@ -42,12 +42,20 @@ impl Catalog {
                 catalog.bad_records = catalog.bad_records.saturating_add(1);
             }
         }
-        for (base, name) in &catalog.extension_names {
-            if let Some(entry) = catalog.entries.get_mut(base) {
-                entry.name.get_or_insert_with(|| name.clone());
+        catalog.apply_extension_names();
+        catalog
+    }
+
+    /// Chỉ gán tên cho base record đúng đời: record đã dùng lại cho file khác không
+    /// được nhận tên của file cũ.
+    fn apply_extension_names(&mut self) {
+        for (base, name) in &self.extension_names {
+            if let Some(entry) = self.entries.get_mut(&record_number(*base)) {
+                if belongs(*base, entry.sequence, entry.in_use) {
+                    entry.name.get_or_insert_with(|| name.clone());
+                }
             }
         }
-        catalog
     }
 
     fn add(&mut self, volume: &Volume, number: u64) -> Result<()> {
@@ -69,7 +77,7 @@ impl Catalog {
             let base = record_number(rec.base);
             self.extensions.entry(base).or_default().push(number);
             if let Some(name) = name {
-                self.extension_names.entry(base).or_insert(name);
+                self.extension_names.push((rec.base, name));
             }
             return Ok(());
         }
@@ -125,7 +133,13 @@ impl Catalog {
             let Ok(rec) = record::parse(&buf) else {
                 continue;
             };
-            if n != number && record_number(rec.base) != number {
+            if n != number
+                && (record_number(rec.base) != number
+                    || !self
+                        .entries
+                        .get(&number)
+                        .is_some_and(|e| belongs(rec.base, e.sequence, e.in_use)))
+            {
                 continue;
             }
             let used = u32_at(&buf, 0x18).unwrap_or(0) as usize;
@@ -198,10 +212,7 @@ impl Catalog {
             let rec = record::parse(&buf)?;
             if n != number {
                 // Bỏ extension record thuộc đời trước của base record.
-                let ok = wanted.is_some_and(|(seq, in_use)| {
-                    let s = sequence(rec.base);
-                    s == seq || (!in_use && s.wrapping_add(1) == seq)
-                });
+                let ok = wanted.is_some_and(|(seq, in_use)| belongs(rec.base, seq, in_use));
                 if !ok {
                     continue;
                 }
@@ -236,6 +247,13 @@ impl Catalog {
             unit,
         }))
     }
+}
+
+/// Extension record trỏ tới `base` có thuộc record mang `sequence` không. NTFS tăng
+/// sequence khi xoá, nên record đã xoá được lệch một.
+fn belongs(base: u64, record_sequence: u16, in_use: bool) -> bool {
+    let wanted = sequence(base);
+    wanted == record_sequence || (!in_use && wanted.wrapping_add(1) == record_sequence)
 }
 
 /// $Bitmap hiện tại của volume: bit 1 là cluster đang được cấp phát.
@@ -280,5 +298,43 @@ impl Bitmap {
             }
         }
         (used, total)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extension_name_needs_the_same_generation() {
+        let mut catalog = Catalog::default();
+        for (number, sequence, in_use) in [(40u64, 3u16, true), (41, 3, false), (42, 5, true)] {
+            catalog.entries.insert(
+                number,
+                Entry {
+                    number,
+                    sequence,
+                    in_use,
+                    is_directory: false,
+                    name: None,
+                    times: None,
+                },
+            );
+        }
+        for (number, sequence) in [(40u64, 3u64), (41, 2), (42, 4)] {
+            let name = name::FileName {
+                parent: ROOT,
+                namespace: 1,
+                name: format!("{number}"),
+            };
+            catalog
+                .extension_names
+                .push((number | sequence << 48, name));
+        }
+        catalog.apply_extension_names();
+        let named = |n: u64| catalog.entries.get(&n).is_some_and(|e| e.name.is_some());
+        // Đúng đời, và đã xoá (lệch một) thì nhận; record đã dùng lại thì không.
+        assert!(named(40) && named(41));
+        assert!(!named(42));
     }
 }

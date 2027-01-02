@@ -6,7 +6,7 @@ use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use fz_core::{Result as FzResult, Status};
+use fz_core::{Evidence, Result as FzResult, Status};
 use fz_integrity::Sha256;
 use fz_ntfs::catalog::{Bitmap, Catalog};
 use fz_ntfs::volume::{Data, Volume};
@@ -94,6 +94,7 @@ struct Found {
     path: String,
     size: Option<u64>,
     content_record: Option<u64>,
+    evidence: Evidence,
     deleted_at: Option<u64>,
     note: &'static str,
 }
@@ -305,7 +306,7 @@ impl<R: BufRead, W: Write> App<'_, R, W> {
                 return Ok(());
             }
         };
-        let found: Vec<Found> = if recycle {
+        let mut found: Vec<Found> = if recycle {
             fz_recycle_bin::scan(&volume, &catalog, &bitmap)
                 .into_iter()
                 .map(|i| Found {
@@ -318,6 +319,7 @@ impl<R: BufRead, W: Write> App<'_, R, W> {
                     path: i.original_path.unwrap_or_else(|| "?".into()),
                     size: i.info.as_ref().map(|x| x.size),
                     content_record: i.content_record,
+                    evidence: i.evidence,
                     deleted_at: i.info.as_ref().map(|x| x.deleted),
                     note: i.note,
                 })
@@ -331,6 +333,7 @@ impl<R: BufRead, W: Write> App<'_, R, W> {
                     path: f.path,
                     size: f.size,
                     content_record: f.content_record,
+                    evidence: f.evidence,
                     deleted_at: f.deleted_at,
                     note: f.note,
                 })
@@ -362,6 +365,9 @@ impl<R: BufRead, W: Write> App<'_, R, W> {
         let mut summary = vec![format!("Volume tại offset {start}")];
         summary.extend(conditions);
         summary.push(format!("Tìm thấy {} mục, {seconds:.1} s", found.len()));
+        if volume.mft_truncated {
+            summary.push("CẢNH BÁO: chỉ quét được một phần $MFT".into());
+        }
         if catalog.bad_records > 0 {
             summary.push(format!("{} MFT record hỏng", catalog.bad_records));
         }
@@ -371,7 +377,7 @@ impl<R: BufRead, W: Write> App<'_, R, W> {
             if let Some(output) = self.output_folder(drive.number)? {
                 self.write_out(
                     (&volume, &catalog),
-                    &found,
+                    &mut found,
                     &drive,
                     &output,
                     &mut outcomes,
@@ -455,7 +461,7 @@ impl<R: BufRead, W: Write> App<'_, R, W> {
     fn write_out(
         &mut self,
         (volume, catalog): (&Volume, &Catalog),
-        found: &[Found],
+        found: &mut [Found],
         drive: &DriveInfo,
         output: &Path,
         outcomes: &mut [Outcome],
@@ -474,7 +480,8 @@ impl<R: BufRead, W: Write> App<'_, R, W> {
             return Ok(());
         }
         let (mut written, mut zeroed, mut failed) = (0u64, 0u64, 0u64);
-        for (i, (f, outcome)) in found.iter().zip(outcomes.iter_mut()).enumerate() {
+        let total = found.len();
+        for (i, (f, outcome)) in found.iter_mut().zip(outcomes.iter_mut()).enumerate() {
             if self.host.cancelled() {
                 summary.push("Người dùng dừng khi đang ghi (Ctrl+C)".into());
                 break;
@@ -483,14 +490,19 @@ impl<R: BufRead, W: Write> App<'_, R, W> {
                 status: f.status,
                 content_record: f.content_record,
                 original_path: (f.path != "?").then_some(f.path.as_str()),
+                evidence: f.evidence,
             };
             let result = fz_recovery::write_file(volume, catalog, &target, output);
             let mut note = f.note.to_string();
             let done = match result {
                 Ok(done) => done,
                 Err(e) => {
+                    let text = e.to_string();
+                    if text.contains(fz_recovery::NOTHING_READ) {
+                        f.status = Status::MetadataOnly;
+                    }
                     failed = failed.saturating_add(1);
-                    note = format!("{note}; lỗi ghi: {e}");
+                    note = format!("{note}; lỗi ghi: {text}");
                     None
                 }
             };
@@ -502,6 +514,16 @@ impl<R: BufRead, W: Write> App<'_, R, W> {
                     Data::Mapped { runs, .. } => runs.iter().filter(|r| r.lcn.is_some()).count(),
                     Data::Resident(_) => 0,
                 });
+            if let Some(w) = &done {
+                f.status = w.status.unwrap_or(f.status);
+                if w.misplaced {
+                    note = format!("{note}; không chuyển được sang thư mục đúng trạng thái");
+                }
+                if !w.lost.is_empty() {
+                    failed = failed.saturating_add(1);
+                    note = format!("{note}; có vùng không đọc được, đã ghi 0");
+                }
+            }
             outcome.written = done;
             if let Some(w) = &outcome.written {
                 written = written.saturating_add(1);
@@ -516,6 +538,7 @@ impl<R: BufRead, W: Write> App<'_, R, W> {
                 .and_then(|e| e.times);
             if let Err(e) = report.add(
                 f.status,
+                f.evidence,
                 &f.path,
                 outcome.written.as_ref(),
                 times,
@@ -525,12 +548,7 @@ impl<R: BufRead, W: Write> App<'_, R, W> {
                 writeln!(self.out, "Không ghi được fz-report.csv: {e}")?;
                 break;
             }
-            write!(
-                self.out,
-                "\r  đang ghi {}/{}",
-                i.saturating_add(1),
-                found.len()
-            )?;
+            write!(self.out, "\r  đang ghi {}/{}", i.saturating_add(1), total)?;
             self.out.flush()?;
         }
         writeln!(self.out)?;
@@ -546,6 +564,7 @@ impl<R: BufRead, W: Write> App<'_, R, W> {
             )?;
         }
         self.score(found, outcomes, summary)?;
+        // Danh sách in trước đó là đánh giá sơ bộ; báo cáo dùng trạng thái sau khi đọc.
         let count = |test: &dyn Fn(&Written) -> bool| {
             outcomes
                 .iter()
@@ -668,6 +687,10 @@ mod tests {
             all_zero,
             blocks: 2,
             zero_blocks,
+            status: None,
+            content: Default::default(),
+            lost: Vec::new(),
+            misplaced: false,
         };
         let mut o = Outcome::default();
         assert_eq!(o.class(), "chưa đọc nội dung");

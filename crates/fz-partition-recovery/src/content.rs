@@ -118,6 +118,8 @@ pub fn match_names(source: &dyn StorageReader, filesystems: &mut [RemnantFs]) ->
             file.carved = Some(content);
             file.status = Status::Unverified;
             file.note = NOTE;
+            // Ghép theo phỏng đoán: checksum đúng không chứng minh đúng file.
+            file.evidence.may_complete = false;
             matched = matched.saturating_add(1);
         }
     }
@@ -176,6 +178,7 @@ trailer\n<< /Size 1 >>\nstartxref\n30\n%%EOF\n";
                     data: None,
                     carved: None,
                     times: None,
+                    evidence: Default::default(),
                     note: "",
                 })
                 .collect(),

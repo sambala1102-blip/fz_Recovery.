@@ -37,6 +37,8 @@ pub struct Volume<'a> {
     start: u64,
     pub boot: BootSector,
     mft: Vec<Run>,
+    /// Sequence của record 0 ở bản đã dùng để đọc bố cục ($MFT hoặc $MFTMirr).
+    mft_sequence: u16,
     pub record_count: u64,
     /// $MFT khai báo lớn hơn phần đã map (ví dụ cần $ATTRIBUTE_LIST).
     pub mft_truncated: bool,
@@ -54,7 +56,7 @@ impl<'a> Volume<'a> {
     /// Mở volume bắt đầu tại `start` bằng boot sector lấy từ nơi khác (bản backup).
     pub fn open_with(source: &'a dyn StorageReader, start: u64, boot: BootSector) -> Result<Self> {
         // Record 0 hỏng thì dùng bản trong $MFTMirr.
-        let (data_size, mft) = mft_layout(source, start, &boot, boot.mft_lcn)
+        let (data_size, mft, mft_sequence) = mft_layout(source, start, &boot, boot.mft_lcn)
             .or_else(|e| mft_layout(source, start, &boot, boot.mft_mirror_lcn).map_err(|_| e))?;
         if mft_belongs(source, start, &boot) == Some(false) {
             return Err(Error::Invalid(
@@ -66,6 +68,7 @@ impl<'a> Volume<'a> {
             start,
             boot,
             mft,
+            mft_sequence,
             record_count: 0,
             mft_truncated: false,
         };
@@ -86,6 +89,7 @@ impl<'a> Volume<'a> {
             start,
             boot,
             mft: Vec::new(),
+            mft_sequence: 0,
             record_count: 0,
             mft_truncated: false,
         }
@@ -166,6 +170,7 @@ impl<'a> Volume<'a> {
         len: u64,
         initialized: u64,
         out: &mut dyn Write,
+        mut lost: Option<&mut Vec<(u64, u64)>>,
     ) -> Result<()> {
         let cluster = u64::from(self.boot.cluster_size);
         let unit_bytes = cluster
@@ -184,17 +189,27 @@ impl<'a> Volume<'a> {
                     end.saturating_sub(r.vcn.max(first))
                 })
                 .sum();
-            let bytes = if allocated == 0 {
-                vec![0u8; unit_bytes as usize]
+            let unit_data = if allocated == 0 {
+                Ok(vec![0u8; unit_bytes as usize])
             } else {
                 let stored = allocated.saturating_mul(cluster).min(unit_bytes);
                 let mut raw = vec![0u8; stored as usize];
-                self.read_mapped(runs, pos, &mut raw)?;
-                if stored < unit_bytes {
-                    lznt1::decompress(&raw, unit_bytes as usize)?
-                } else {
-                    raw
+                self.read_mapped(runs, pos, &mut raw).and_then(|()| {
+                    if stored < unit_bytes {
+                        lznt1::decompress(&raw, unit_bytes as usize)
+                    } else {
+                        Ok(raw)
+                    }
+                })
+            };
+            let bytes = match (unit_data, lost.as_deref_mut()) {
+                (Ok(bytes), _) => bytes,
+                // Không đọc hoặc không giải nén được: cả đơn vị nén bị mất.
+                (Err(_), Some(lost)) => {
+                    add_range(lost, pos, unit_bytes.min(len.saturating_sub(pos)));
+                    vec![0u8; unit_bytes as usize]
                 }
+                (Err(e), None) => return Err(e),
             };
             let take = unit_bytes.min(len.saturating_sub(pos));
             let valid = take.min(initialized.saturating_sub(pos));
@@ -232,7 +247,11 @@ impl<'a> Volume<'a> {
     fn mft_extension(&self, number: u64, first: u64) -> Option<Vec<Run>> {
         let buf = self.read_record(number).ok()??;
         let rec = record::parse(&buf).ok()?;
-        if rec.base == 0 || rec.base & 0x0000_FFFF_FFFF_FFFF != 0 {
+        // Phải trỏ về đúng đời hiện tại của record 0.
+        if rec.base == 0
+            || rec.base & 0x0000_FFFF_FFFF_FFFF != 0
+            || (rec.base >> 48) != u64::from(self.mft_sequence)
+        {
             return None;
         }
         let attr = rec.attributes.iter().find(|a| {
@@ -288,6 +307,78 @@ impl<'a> Volume<'a> {
         }
     }
 
+    /// Như `copy_data`, nhưng khoảng không đọc được thì ghi 0 và đi tiếp. Trả về các
+    /// khoảng (offset trong file, độ dài) đã phải ghi 0.
+    pub fn copy_data_lossy(&self, data: &Data, out: &mut dyn Write) -> Result<Vec<(u64, u64)>> {
+        let mut lost = Vec::new();
+        match data {
+            Data::Resident(v) => out.write_all(v)?,
+            Data::Mapped {
+                runs,
+                initialized,
+                unit,
+                ..
+            } if *unit > 0 => {
+                let len = self.recoverable_len(data);
+                self.copy_compressed(runs, *unit, len, *initialized, out, Some(&mut lost))?;
+            }
+            Data::Mapped {
+                runs, initialized, ..
+            } => {
+                let len = self.recoverable_len(data);
+                let mut pos = 0u64;
+                let mut buf = vec![0u8; CHUNK as usize];
+                while pos < len {
+                    let n = CHUNK.min(len.saturating_sub(pos));
+                    let part = buf
+                        .get_mut(..n as usize)
+                        .ok_or(Error::Invalid("vị trí buffer"))?;
+                    let valid = n.min(initialized.saturating_sub(pos)) as usize;
+                    let (head, tail) = part
+                        .split_at_mut_checked(valid)
+                        .ok_or(Error::Invalid("vị trí buffer"))?;
+                    if self.read_mapped(runs, pos, head).is_err() {
+                        self.read_pieces(runs, pos, head, &mut lost)?;
+                    }
+                    tail.fill(0);
+                    out.write_all(part)?;
+                    pos = pos.saturating_add(n);
+                }
+            }
+        }
+        Ok(lost)
+    }
+
+    /// Đọc lại từng khối 4096 rồi 512 byte để chỉ mất đúng phần hỏng.
+    fn read_pieces(
+        &self,
+        runs: &[Run],
+        offset: u64,
+        buf: &mut [u8],
+        lost: &mut Vec<(u64, u64)>,
+    ) -> Result<()> {
+        let mut at = offset;
+        for block in buf.chunks_mut(4096) {
+            let size = block.len() as u64;
+            if self.read_mapped(runs, at, block).is_err() {
+                let mut sector_at = at;
+                for sector in block.chunks_mut(512) {
+                    match self.read_mapped(runs, sector_at, sector) {
+                        Ok(()) => {}
+                        Err(Error::Io(_) | Error::OutOfBounds { .. }) => {
+                            sector.fill(0);
+                            add_range(lost, sector_at, sector.len() as u64);
+                        }
+                        Err(e) => return Err(e),
+                    }
+                    sector_at = sector_at.saturating_add(sector.len() as u64);
+                }
+            }
+            at = at.saturating_add(size);
+        }
+        Ok(())
+    }
+
     /// Ghi nội dung ra `out`. Phần sau initialized size được ghi là 0 như NTFS.
     pub fn copy_data(&self, data: &Data, out: &mut dyn Write) -> Result<()> {
         match data {
@@ -298,7 +389,8 @@ impl<'a> Volume<'a> {
                 unit,
                 ..
             } if *unit > 0 => {
-                self.copy_compressed(runs, *unit, self.recoverable_len(data), *initialized, out)?;
+                let len = self.recoverable_len(data);
+                self.copy_compressed(runs, *unit, len, *initialized, out, None)?;
             }
             Data::Mapped {
                 runs, initialized, ..
@@ -356,7 +448,7 @@ fn mft_layout(
     start: u64,
     boot: &BootSector,
     lcn: u64,
-) -> Result<(u64, Vec<Run>)> {
+) -> Result<(u64, Vec<Run>, u16)> {
     let at = lcn
         .checked_mul(u64::from(boot.cluster_size))
         .and_then(|o| o.checked_add(start))
@@ -373,7 +465,16 @@ fn mft_layout(
     let Body::NonResident { data_size, .. } = attr.body else {
         return Err(Error::Invalid("$DATA của $MFT phải non-resident"));
     };
-    Ok((data_size, attr.runs(boot.total_clusters())?))
+    let runs = attr.runs(boot.total_clusters())?;
+    Ok((data_size, runs, first.sequence))
+}
+
+/// Thêm một khoảng, gộp với khoảng liền trước.
+fn add_range(ranges: &mut Vec<(u64, u64)>, at: u64, len: u64) {
+    match ranges.last_mut() {
+        Some(last) if last.0.saturating_add(last.1) == at => last.1 = last.1.saturating_add(len),
+        _ => ranges.push((at, len)),
+    }
 }
 
 /// Số byte liên tục tính từ VCN 0 mà các run mô tả.

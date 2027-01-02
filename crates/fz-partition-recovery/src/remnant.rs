@@ -5,7 +5,9 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use fz_core::{u16_at, u32_at, Result, Status, Times};
+use fz_core::{
+    u16_at, u32_at, Allocation, Evidence, Mapping, Metadata, PathState, Result, Status, Times,
+};
 use fz_ntfs::boot::BootSector;
 use fz_ntfs::catalog::{Bitmap, Catalog};
 use fz_ntfs::index;
@@ -45,6 +47,7 @@ pub struct RemnantFile {
     /// Nội dung ghép theo kích thước và loại khi record đã mất (xem `content`).
     pub carved: Option<fz_carving::Content>,
     pub times: Option<Times>,
+    pub evidence: Evidence,
     pub note: &'static str,
 }
 
@@ -72,6 +75,8 @@ impl RemnantFs {
 pub struct RemnantReport {
     /// Số byte không đọc được khi quét.
     pub unreadable: u64,
+    /// Số cấu trúc FILE chưa được xét vì vượt trần: kết quả không đầy đủ.
+    pub skipped_records: u64,
     /// Offset các volume còn mở được bình thường; record của chúng không nằm trong kết quả.
     pub current_volumes: Vec<u64>,
     pub filesystems: Vec<RemnantFs>,
@@ -246,6 +251,8 @@ type Group = BTreeMap<u64, Raw>;
 type Names = HashMap<u64, Option<(u64, String)>>;
 
 struct Scan {
+    /// Số cấu trúc FILE bị bỏ vì đã chạm trần `MAX_RECORDS`.
+    skipped: u64,
     groups: BTreeMap<(u64, u32), Group>,
     names: Names,
     /// Tham chiếu -> kích thước của các file (không phải thư mục) thấy trong INDX.
@@ -287,12 +294,14 @@ fn sweep(
     source: &dyn StorageReader,
     current: &[Current],
     wanted: &[bool],
+    limit: usize,
     progress: &mut dyn FnMut(u64, u64),
 ) -> Scan {
     let mut scan = Scan {
         groups: BTreeMap::new(),
         names: HashMap::new(),
         listed: BTreeMap::new(),
+        skipped: 0,
     };
     let total = source.len();
     let mut chunk = vec![0u8; CHUNK];
@@ -337,7 +346,11 @@ fn sweep(
                 let inside_current = current
                     .iter()
                     .any(|v| v.mft.iter().any(|&(a, b)| (a..b).contains(&at)));
-                if inside_current || records >= MAX_RECORDS {
+                if inside_current {
+                    continue;
+                }
+                if records >= limit {
+                    scan.skipped = scan.skipped.saturating_add(1);
                     continue;
                 }
                 // Số record chỉ được ghi từ NTFS 3.1 (USA bắt đầu từ 0x30).
@@ -565,15 +578,30 @@ fn assess(
     geometry: Option<Geometry>,
     start: u64,
     data: &Data,
-) -> (Status, &'static str) {
+) -> (Status, &'static str, Mapping, Allocation) {
     let Data::Mapped { runs, size, .. } = data else {
-        return (Status::Complete, "nội dung nằm trong record cũ còn nguyên");
+        return (
+            Status::Complete,
+            "nội dung nằm trong record cũ còn nguyên",
+            Mapping::Resident,
+            Allocation::Unknown,
+        );
     };
     let Some(geometry) = geometry else {
-        return (Status::MetadataOnly, "chưa xác định được vị trí volume cũ");
+        return (
+            Status::MetadataOnly,
+            "chưa xác định được vị trí volume cũ",
+            Mapping::None,
+            Allocation::Unknown,
+        );
     };
     if volume.recoverable_len(data) < *size {
-        return (Status::Partial, "thiếu data run");
+        return (
+            Status::Partial,
+            "thiếu data run",
+            Mapping::Missing,
+            Allocation::Unknown,
+        );
     }
     let cluster = u64::from(geometry.cluster_size);
     let (mut used, mut all) = (0u64, 0u64);
@@ -587,27 +615,25 @@ fn assess(
             }
         }
     }
-    if used > 0 && used == all {
+    let (allocation, note) = if used > 0 && used == all {
         (
-            Status::Corrupted,
-            "filesystem hiện tại đã cấp phát toàn bộ cluster",
+            Allocation::Allocated,
+            "filesystem hiện tại đã cấp phát toàn bộ cluster, có thể đã bị ghi đè",
         )
     } else if used > 0 {
         (
-            Status::Partial,
-            "filesystem hiện tại đã cấp phát một phần cluster",
+            Allocation::Partly,
+            "filesystem hiện tại đã cấp phát một phần cluster, có thể đã bị ghi đè",
         )
     } else if geometry.verified {
-        (
-            Status::Unverified,
-            "không chứng minh được là chưa bị ghi đè",
-        )
+        (Allocation::Free, "không chứng minh được là chưa bị ghi đè")
     } else {
         (
-            Status::Unverified,
+            Allocation::Free,
             "vị trí volume cũ chỉ là giả định theo boot sector",
         )
-    }
+    };
+    (Status::Unverified, note, Mapping::Full, allocation)
 }
 
 const NAME_ONLY: &str = "chỉ còn tên trong index thư mục; record đã bị ghi đè";
@@ -673,6 +699,15 @@ fn lost_files(
                 data: None,
                 carved: None,
                 times: None,
+                evidence: Evidence {
+                    metadata: Metadata::NameOnly,
+                    path: if path_complete {
+                        PathState::Full
+                    } else {
+                        PathState::Broken
+                    },
+                    ..Evidence::default()
+                },
                 note: NAME_ONLY,
             });
         }
@@ -690,7 +725,7 @@ pub fn scan(
         wanted.push(has_structures(chunk));
     })?;
     let current = current_volumes(source, &report.candidates);
-    let mut found = sweep(source, &current, &wanted, progress);
+    let mut found = sweep(source, &current, &wanted, MAX_RECORDS, progress);
     // Nhóm chỉ có file hệ thống (ví dụ $MFTMirr) không có gì để khôi phục.
     found
         .groups
@@ -745,12 +780,19 @@ pub fn scan(
                 ),
             };
             let data = data_of(&extensions, number, raw, clusters);
-            let (status, note) = match &data {
+            let (status, note, mapping, allocation) = match &data {
                 _ if raw.unsupported => (
                     Status::MetadataOnly,
                     "file mã hoá EFS hoặc kiểu nén chưa hỗ trợ",
+                    Mapping::None,
+                    Allocation::Unknown,
                 ),
-                None => (Status::MetadataOnly, "không đọc được $DATA"),
+                None => (
+                    Status::MetadataOnly,
+                    "không đọc được $DATA",
+                    Mapping::None,
+                    Allocation::Unknown,
+                ),
                 Some(d) => assess(&volume, &current, shape, start, d),
             };
             fs.files.push(RemnantFile {
@@ -762,6 +804,18 @@ pub fn scan(
                 data: data.filter(|_| status != Status::MetadataOnly),
                 carved: None,
                 times: raw.times,
+                evidence: Evidence {
+                    metadata: Metadata::Record,
+                    path: if path_complete {
+                        PathState::Full
+                    } else {
+                        PathState::Broken
+                    },
+                    mapping,
+                    allocation,
+                    // Vị trí volume cũ chỉ là giả định thì không nâng lên `Complete`.
+                    may_complete: shape.is_some_and(|g| g.verified),
+                },
                 note,
             });
         }
@@ -781,9 +835,58 @@ pub fn scan(
     }
     Ok(RemnantReport {
         unreadable: report.unreadable,
+        skipped_records: found.skipped,
         current_volumes: current.iter().map(|c| c.start).collect(),
         filesystems,
     })
+}
+
+#[cfg(test)]
+#[allow(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
+mod limit_tests {
+    use super::*;
+
+    /// MFT record nhỏ nhất đọc được: không có attribute nào.
+    fn empty_record(number: u32) -> Vec<u8> {
+        let mut r = vec![0u8; 1024];
+        r[..4].copy_from_slice(b"FILE");
+        r[4] = 0x30;
+        r[6] = 3;
+        r[0x10] = 1;
+        r[0x14] = 0x38;
+        r[0x16] = 1;
+        r[0x18] = 0x40;
+        r[0x2C..0x30].copy_from_slice(&number.to_le_bytes());
+        r[0x30] = 1;
+        r[510] = 1;
+        r[1022] = 1;
+        r[0x38..0x3C].fill(0xFF);
+        r
+    }
+
+    struct Memory(Vec<u8>);
+    impl StorageReader for Memory {
+        fn len(&self) -> u64 {
+            self.0.len() as u64
+        }
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+            let data = self.0.get(offset as usize..).unwrap_or(&[]);
+            let n = data.len().min(buf.len());
+            buf[..n].copy_from_slice(&data[..n]);
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn records_over_the_limit_are_counted_not_hidden() {
+        // Record số N nằm tại byte N * 1024 kể từ đầu $MFT.
+        let mut bytes = vec![0u8; 24 * 1024];
+        bytes.extend((24..29).flat_map(empty_record));
+        let disk = Memory(bytes);
+        let found = sweep(&disk, &[], &[true], 3, &mut |_, _| {});
+        let kept: usize = found.groups.values().map(|g| g.len()).sum();
+        assert_eq!((kept, found.skipped), (3, 2));
+    }
 }
 
 #[cfg(test)]

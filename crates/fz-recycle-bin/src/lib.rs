@@ -4,7 +4,7 @@ pub mod index_file;
 
 use std::collections::{BTreeMap, HashMap};
 
-use fz_core::Status;
+use fz_core::{Evidence, Mapping, Metadata, PathState, Status};
 use fz_ntfs::catalog::{Bitmap, Catalog, Entry};
 use fz_ntfs::name::record_number;
 use fz_ntfs::volume::Volume;
@@ -21,6 +21,7 @@ pub struct Item {
     pub info: Option<IndexInfo>,
     pub index_record: Option<u64>,
     pub content_record: Option<u64>,
+    pub evidence: Evidence,
     /// Record nội dung đã bị đánh dấu xóa.
     pub deleted: bool,
     pub note: &'static str,
@@ -34,6 +35,7 @@ impl Item {
             info: None,
             index_record: None,
             content_record: None,
+            evidence: Evidence::default(),
             deleted: false,
             note,
         }
@@ -124,6 +126,7 @@ pub fn scan(volume: &Volume, catalog: &Catalog, bitmap: &Bitmap) -> Vec<Item> {
                     if item.data_size.is_some_and(|s| s != info.size) {
                         item.item.status = Status::Unverified;
                         item.item.note = "kích thước $R không khớp $I";
+                        item.item.evidence.may_complete = false;
                     }
                     let mut item = item.item;
                     if !i.in_use {
@@ -133,6 +136,7 @@ pub fn scan(volume: &Volume, catalog: &Catalog, bitmap: &Bitmap) -> Vec<Item> {
                         }
                     }
                     item.original_path = Some(info.path.clone());
+                    item.evidence.path = PathState::Full;
                     item.info = Some(info.clone());
                     item.index_record = Some(i.number);
                     items.push(item);
@@ -148,6 +152,8 @@ pub fn scan(volume: &Volume, catalog: &Catalog, bitmap: &Bitmap) -> Vec<Item> {
                     };
                     let mut item = Item::new(Status::MetadataOnly, note);
                     item.original_path = Some(info.path.clone());
+                    item.evidence.metadata = Metadata::NameOnly;
+                    item.evidence.path = PathState::Full;
                     item.info = Some(info.clone());
                     item.index_record = Some(i.number);
                     item.deleted = !i.in_use;
@@ -155,9 +161,13 @@ pub fn scan(volume: &Volume, catalog: &Catalog, bitmap: &Bitmap) -> Vec<Item> {
                 }
                 for r in contents.iter().filter(|r| !r.is_directory) {
                     let mut item = assess(volume, catalog, bitmap, r).item;
-                    if matches!(item.status, Status::Complete | Status::Unverified) {
+                    if item.status != Status::MetadataOnly {
                         item.status = Status::ContentOnly;
-                        item.note = "không có $I tương ứng";
+                        item.note = if item.evidence.mapping == Mapping::Missing {
+                            "không có $I tương ứng; thiếu data run"
+                        } else {
+                            "không có $I tương ứng"
+                        };
                     }
                     items.push(item);
                 }
@@ -176,6 +186,7 @@ fn assess(volume: &Volume, catalog: &Catalog, bitmap: &Bitmap, entry: &Entry) ->
     let a = fz_metadata_recovery::assess(volume, catalog, bitmap, entry);
     let mut item = Item::new(a.status, a.note);
     item.content_record = Some(entry.number);
+    item.evidence = a.evidence;
     item.deleted = !entry.in_use;
     Assessed {
         item,
@@ -213,6 +224,7 @@ fn expand(
             } else {
                 let mut item = assess(volume, catalog, bitmap, child).item;
                 item.original_path = Some(child_path);
+                item.evidence.path = PathState::Full;
                 item.info = Some(info.clone());
                 item.index_record = Some(index.number);
                 items.push(item);

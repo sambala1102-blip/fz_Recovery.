@@ -5,7 +5,8 @@
 - Gom record theo vị trí gốc $MFT. Hình học volume cũ được kiểm bằng INDX của thư mục cũ;
   nếu không kiểm được thì chỉ nhận boot sector đặt $MFT đúng vị trí và ghi rõ là giả định.
 - Tên thư mục đã mất record được lấy từ INDX; không còn thì đặt vào $Orphan\dir-N.
-- Cluster mà filesystem hiện tại đã cấp phát thì hạ xuống Partial / Corrupted.
+- Cluster mà filesystem hiện tại đã cấp phát chỉ được ghi chú (cột allocation), file vẫn là
+  Unverified cho tới khi kiểm nội dung: cấp phát lại không chứng minh đã ghi đè.
 
 ## Thử nghiệm (tests/format_e2e.py, mkntfs -Q, chưa phải Windows)
 Xem kết quả khi chạy script; image 96 MiB, 164 file.

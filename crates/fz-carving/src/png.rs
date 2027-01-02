@@ -2,6 +2,8 @@
 
 use fz_integrity::crc32;
 
+use fz_core::ContentCheck;
+
 use crate::window::Window;
 use crate::{Content, Found, Options, Validation};
 
@@ -92,6 +94,36 @@ fn bridge(window: &mut Window, options: &Options, at: usize) -> Option<(usize, u
         split = split.checked_add(cluster)?;
     }
     solution
+}
+
+/// Kiểm một file PNG đã ghi ra dài `len` byte. `Failed` chỉ khi một chunk nằm trọn
+/// trong file có CRC sai.
+pub(crate) fn check(window: &mut Window, len: usize) -> ContentCheck {
+    if window.get(0, HEADER) != Some(b"\x89PNG\r\n\x1a\n".as_slice()) {
+        return ContentCheck::NotChecked;
+    }
+    let mut at = HEADER;
+    while let Some((kind, total)) = chunk_header(window, at) {
+        if at.saturating_add(total) > len {
+            break;
+        }
+        let Some(chunk) = window.get(at, total) else {
+            break;
+        };
+        if !crc_ok(chunk) {
+            return ContentCheck::Failed;
+        }
+        at = at.saturating_add(total);
+        if &kind == b"IEND" {
+            return if at == len {
+                ContentCheck::Checksum
+            } else {
+                // Còn byte sau IEND không được CRC nào phủ.
+                ContentCheck::Structure
+            };
+        }
+    }
+    ContentCheck::NotChecked
 }
 
 pub(crate) fn carve(window: &mut Window, options: &Options) -> Option<Found> {

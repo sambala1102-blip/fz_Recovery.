@@ -15,21 +15,104 @@ pub enum Error {
     Invalid(&'static str),
 }
 
-/// Mức độ tin cậy của một kết quả khôi phục.
+/// Mức độ tin cậy của một kết quả khôi phục. Thứ tự ưu tiên xem `final_status`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
-    /// Mapping đầy đủ, record còn nguyên. Chưa phải xác minh nội dung bằng hash.
+    /// Đủ byte, không lỗi đọc, và nội dung được checksum xác nhận (hoặc nằm ngay
+    /// trong MFT record đã qua kiểm fixup).
     Complete,
-    /// Mất một phần dữ liệu.
+    /// Biết rõ có khoảng không lấy được: thiếu data run hoặc lỗi đọc.
     Partial,
-    /// Đọc được nhưng không có gì bảo đảm nội dung còn đúng.
+    /// Đủ byte theo metadata nhưng không có gì xác nhận nội dung còn đúng.
     Unverified,
-    /// Chỉ còn metadata.
+    /// Không lấy được byte nào.
     MetadataOnly,
     /// Chỉ còn nội dung, tên và đường dẫn gốc không xác minh được.
     ContentOnly,
-    /// Vùng dữ liệu đã bị cấp phát lại.
+    /// Có bằng chứng byte đọc ra là sai (checksum không khớp).
     Corrupted,
+}
+
+/// Trục 1: metadata của file còn ở dạng nào.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Metadata {
+    /// Còn MFT record.
+    Record,
+    /// Chỉ còn tên trong index hoặc nhật ký.
+    NameOnly,
+    #[default]
+    None,
+}
+
+/// Trục 2: tên và đường dẫn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PathState {
+    Full,
+    /// Chuỗi thư mục cha bị đứt.
+    Broken,
+    #[default]
+    None,
+}
+
+/// Trục 3: vị trí dữ liệu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Mapping {
+    Resident,
+    Full,
+    Missing,
+    #[default]
+    None,
+}
+
+/// Cluster theo $Bitmap hiện tại. Cấp phát lại KHÔNG chứng minh đã bị ghi đè.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Allocation {
+    Free,
+    Allocated,
+    Partly,
+    #[default]
+    Unknown,
+}
+
+/// Trục 4: kết quả kiểm nội dung sau khi đọc.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ContentCheck {
+    /// Checksum của chính định dạng file khớp toàn bộ.
+    Checksum,
+    /// Chỉ cấu trúc đọc được, không có checksum.
+    Structure,
+    #[default]
+    NotChecked,
+    /// Checksum không khớp.
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Evidence {
+    pub metadata: Metadata,
+    pub path: PathState,
+    pub mapping: Mapping,
+    pub allocation: Allocation,
+    /// `false` khi có mâu thuẫn hoặc ghép theo phỏng đoán: checksum đúng cũng
+    /// không được nâng lên `Complete`.
+    pub may_complete: bool,
+}
+
+/// Trạng thái sau khi đã đọc nội dung. `preliminary` là đánh giá từ metadata.
+pub fn final_status(
+    preliminary: Status,
+    evidence: Evidence,
+    read_errors: bool,
+    check: ContentCheck,
+) -> Status {
+    match preliminary {
+        Status::ContentOnly | Status::MetadataOnly => preliminary,
+        _ if read_errors => Status::Partial,
+        _ if check == ContentCheck::Failed => Status::Corrupted,
+        _ if evidence.mapping == Mapping::Missing => Status::Partial,
+        _ if check == ContentCheck::Checksum && evidence.may_complete => Status::Complete,
+        _ => preliminary,
+    }
 }
 
 /// Thời gian NTFS (FILETIME: 100 ns từ 1601-01-01 UTC).

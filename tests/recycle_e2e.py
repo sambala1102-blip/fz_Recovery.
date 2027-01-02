@@ -257,8 +257,10 @@ def main():
         exact = score(truth, files)
         status = {r[2]: r[0] for r in rows}
         overwritten = full("bị ghi đè.dat")
-        check("cluster bị cấp phát lại là Corrupted", status.get(overwritten) == "Corrupted")
-        check("khôi phục đủ phần còn lại", exact == set(truth) - {only_i, only_r, overwritten})
+        # Chỉ bật bit $Bitmap, byte còn nguyên: cấp phát lại không phải bằng chứng ghi đè.
+        check("cluster bị cấp phát lại là Unverified", status.get(overwritten) == "Unverified")
+        check("file đó vẫn được ghi ra đúng nội dung", overwritten in exact)
+        check("khôi phục đủ phần còn lại", exact == set(truth) - {only_i, only_r})
         check("video đã xóa là Unverified", status.get(full("video phân mảnh.mp4")) == "Unverified")
 
         print("Xóa bằng ntfs-3g (chưa rõ có giống Windows, chỉ để quan sát)")

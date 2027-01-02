@@ -5,10 +5,14 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use fz_core::{filetime_utc, Error, Result, Status, Times, UNIX_EPOCH_FILETIME};
+use fz_core::{
+    filetime_utc, final_status, ContentCheck, Error, Evidence, Result, Status, Times,
+    UNIX_EPOCH_FILETIME,
+};
 use fz_integrity::Sha256;
 use fz_ntfs::catalog::Catalog;
 use fz_ntfs::volume::{Data, Volume};
+use fz_storage::ImageReader;
 
 /// Tên thư mục theo mức tin cậy; `None` nghĩa là không có gì đáng ghi ra.
 fn bucket(status: Status) -> Option<&'static str> {
@@ -17,7 +21,8 @@ fn bucket(status: Status) -> Option<&'static str> {
         Status::Partial => Some("partial"),
         Status::Unverified => Some("unverified"),
         Status::ContentOnly => Some("content_only"),
-        Status::MetadataOnly | Status::Corrupted => None,
+        Status::Corrupted => Some("corrupted"),
+        Status::MetadataOnly => None,
     }
 }
 
@@ -119,6 +124,7 @@ pub struct Target<'a> {
     pub status: Status,
     pub content_record: Option<u64>,
     pub original_path: Option<&'a str>,
+    pub evidence: Evidence,
 }
 
 /// Một file đã ghi ra, kèm SHA-256 của đúng những byte đã ghi.
@@ -132,6 +138,13 @@ pub struct Written {
     /// Số khối 4 KiB của file, và số khối trong đó toàn số 0.
     pub blocks: u64,
     pub zero_blocks: u64,
+    /// Trạng thái sau khi đọc; `None` với file không qua đánh giá (carving).
+    pub status: Option<Status>,
+    pub content: ContentCheck,
+    /// Khoảng (offset, độ dài) không đọc được, đã ghi 0 trong file.
+    pub lost: Vec<(u64, u64)>,
+    /// Không chuyển được sang thư mục đúng trạng thái: file vẫn ở thư mục cũ.
+    pub misplaced: bool,
 }
 
 struct Hashing<W> {
@@ -228,6 +241,10 @@ pub fn write_new(
         size: out.size,
         all_zero: out.size > 0 && !out.nonzero,
         sha256: out.hash.finish_hex(),
+        status: None,
+        content: ContentCheck::NotChecked,
+        lost: Vec::new(),
+        misplaced: false,
     })
 }
 
@@ -291,14 +308,16 @@ impl Report {
         fs::create_dir_all(out)?;
         let (_, mut file) = create_unique(out, "fz-report.csv")?;
         // BOM để Excel đọc đúng UTF-8.
-        file.write_all("\u{FEFF}status,original_path,size,sha256,written_to,created_utc,modified_utc,deleted_utc,note\r\n".as_bytes())?;
+        file.write_all("\u{FEFF}status,original_path,size,sha256,written_to,created_utc,modified_utc,deleted_utc,note,metadata,name_path,mapping,allocation,content_check,unread_ranges\r\n".as_bytes())?;
         Ok(Self(file))
     }
 
     /// Ghi một dòng, kể cả cho mục không khôi phục được.
+    #[allow(clippy::too_many_arguments)]
     pub fn add(
         &mut self,
         status: Status,
+        evidence: Evidence,
         original: &str,
         written: Option<&Written>,
         times: Option<Times>,
@@ -315,12 +334,28 @@ impl Report {
             cell(&times.map_or(String::new(), |t| filetime_utc(t.modified))),
             cell(&deleted.map_or(String::new(), filetime_utc)),
             cell(note),
+            cell(&format!("{:?}", evidence.metadata)),
+            cell(&format!("{:?}", evidence.path)),
+            cell(&format!("{:?}", evidence.mapping)),
+            cell(&format!("{:?}", evidence.allocation)),
+            cell(&written.map_or(String::new(), |w| format!("{:?}", w.content))),
+            cell(&written.map_or(String::new(), |w| {
+                let ranges: Vec<String> = w
+                    .lost
+                    .iter()
+                    .map(|(at, len)| format!("{at}+{len}"))
+                    .collect();
+                ranges.join(";")
+            })),
         ]
         .join(",");
         self.0.write_all(format!("{row}\r\n").as_bytes())?;
         Ok(())
     }
 }
+
+/// Lỗi khi không đọc được byte nào: mục đó là `MetadataOnly`.
+pub const NOTHING_READ: &str = "không đọc được byte nào của file";
 
 /// Trả về `None` nếu mục này không có nội dung để ghi.
 pub fn write_file(
@@ -329,51 +364,159 @@ pub fn write_file(
     target: &Target,
     out: &Path,
 ) -> Result<Option<Written>> {
-    let (Some(bucket), Some(record)) = (bucket(target.status), target.content_record) else {
+    let Some(record) = target.content_record else {
         return Ok(None);
     };
+    if bucket(target.status).is_none() {
+        return Ok(None);
+    }
     let Some(data) = catalog.data(volume, record)? else {
         return Ok(None);
     };
     let fallback = format!("record-{record}");
-    let written = write_data(
+    let times = catalog.entries.get(&record).and_then(|e| e.times);
+    write_mapped(
         volume,
         &data,
-        &out.join(bucket),
+        (target.status, target.evidence),
         target.original_path.unwrap_or(&fallback),
-    )?;
-    if let Some(times) = catalog.entries.get(&record).and_then(|e| e.times) {
-        restore_times(&written.path, times);
-    }
-    Ok(Some(written))
+        times,
+        out,
+    )
 }
 
-/// Ghi dữ liệu đã định vị được, chỉ khi mức tin cậy cho phép.
+/// Ghi dữ liệu đã định vị được, kiểm nội dung, rồi đặt file vào thư mục theo trạng
+/// thái cuối cùng. `assessment` là đánh giá từ metadata.
 pub fn write_mapped(
     volume: &Volume,
     data: &Data,
-    status: Status,
+    assessment: (Status, Evidence),
     path: &str,
     times: Option<Times>,
     out: &Path,
 ) -> Result<Option<Written>> {
-    let Some(bucket) = bucket(status) else {
+    let (preliminary, evidence) = assessment;
+    let Some(folder) = bucket(preliminary) else {
         return Ok(None);
     };
-    let written = write_data(volume, data, &out.join(bucket), path)?;
+    let root = out.join(folder);
+    let mut lost = Vec::new();
+    let mut written = write_new(&root, path, |file| {
+        lost = volume.copy_data_lossy(data, file)?;
+        Ok(())
+    })?;
+    let missing = lost.iter().fold(0u64, |sum, r| sum.saturating_add(r.1));
+    if missing > 0 && missing >= written.size {
+        // File toàn số 0 do không đọc được gì thì không phải kết quả.
+        fs::remove_file(&written.path)?;
+        return Err(Error::Invalid(NOTHING_READ));
+    }
+    // Có lỗi đọc thì checksum sai là đương nhiên, không dùng làm bằng chứng.
+    if lost.is_empty() {
+        written.content = check_content(&written.path, path);
+    }
+    let status = final_status(preliminary, evidence, !lost.is_empty(), written.content);
+    written.lost = lost;
+    written.status = Some(status);
+    if let Some(folder_now) = bucket(status).filter(|f| *f != folder) {
+        // Chuyển lỗi vẫn phải giữ trạng thái đúng, không quay về đánh giá sơ bộ.
+        match move_to(&written.path, &root, &out.join(folder_now)) {
+            Ok(path) => written.path = path,
+            Err(_) => written.misplaced = true,
+        }
+    }
     if let Some(times) = times {
         restore_times(&written.path, times);
     }
     Ok(Some(written))
 }
 
-fn write_data(volume: &Volume, data: &Data, root: &Path, path: &str) -> Result<Written> {
-    write_new(root, path, |file| volume.copy_data(data, file))
+fn check_content(written: &Path, original: &str) -> ContentCheck {
+    let extension = original.rsplit_once('.').map_or("", |(_, e)| e);
+    ImageReader::open(written).map_or(ContentCheck::NotChecked, |r| {
+        fz_carving::check(&r, extension)
+    })
+}
+
+/// Chuyển file từ thư mục `from` sang `to`, giữ đường dẫn con, không ghi đè.
+fn move_to(path: &Path, from: &Path, to: &Path) -> Result<PathBuf> {
+    let relative = path
+        .strip_prefix(from)
+        .map_err(|_| Error::Invalid("đường dẫn kết quả"))?;
+    let dir = relative
+        .parent()
+        .map_or_else(|| to.to_path_buf(), |p| to.join(p));
+    fs::create_dir_all(&dir)?;
+    let name = relative
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or(Error::Invalid("đường dẫn kết quả"))?;
+    let (target, placeholder) = create_unique(&dir, name)?;
+    drop(placeholder);
+    // Chỉ thay file rỗng vừa tự tạo để giữ chỗ.
+    fs::rename(path, &target)?;
+    // Dọn thư mục rỗng còn lại; thư mục còn file thì `remove_dir` từ chối.
+    let mut old = path.parent();
+    while let Some(dir) = old.filter(|d| d.starts_with(from)) {
+        if fs::remove_dir(dir).is_err() {
+            break;
+        }
+        old = dir.parent();
+    }
+    Ok(target)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_move_keeps_the_final_status() {
+        use fz_ntfs::boot::BootSector;
+        use fz_storage::StorageReader;
+
+        struct Nothing;
+        impl StorageReader for Nothing {
+            fn len(&self) -> u64 {
+                1 << 20
+            }
+            fn read_at(&self, _: u64, _: &mut [u8]) -> Result<usize> {
+                Err(Error::Invalid("không dùng"))
+            }
+        }
+        let boot = BootSector {
+            bytes_per_sector: 512,
+            cluster_size: 4096,
+            total_sectors: 2048,
+            mft_lcn: 0,
+            mft_mirror_lcn: 0,
+            record_size: 1024,
+            index_record_size: 4096,
+            serial: 0,
+        };
+        let volume = Volume::without_mft(&Nothing, 0, boot);
+        // PNG có chunk IEND sai CRC.
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend(*b"\0\0\0\0IEND\0\0\0\0");
+        let dir = std::env::temp_dir().join(format!("fz-move-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        // Một file chiếm chỗ thư mục `corrupted`.
+        fs::write(dir.join("corrupted"), b"x").unwrap();
+        let written = write_mapped(
+            &volume,
+            &Data::Resident(png),
+            (Status::Complete, Evidence::default()),
+            "a.png",
+            None,
+            &dir,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(written.misplaced);
+        assert_eq!(written.status, Some(Status::Corrupted));
+        assert!(written.path.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn long_names_are_shortened_and_keep_extension() {
